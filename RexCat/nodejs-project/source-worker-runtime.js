@@ -230,6 +230,9 @@ async function installManagedFileView(sourcePath, compatibilityPath) {
   const redirects = new Map();
   const nativeRealpath = fs.realpath.native;
   const nativeRealpathSync = fs.realpathSync.native || fs.realpathSync;
+  // 在下方 fs 补丁安装前留存原生 statSync，供 mkdir 的幂等判定使用，
+  // 避免判定逻辑被 redirectedPath 重定向或再次经过任何 fs 包装。
+  const nativeStatSync = fs.statSync;
   for (const name of managedFileNames) {
     redirects.set(path.resolve(compatibilityPath, name), path.resolve(sourcePath, name));
   }
@@ -319,9 +322,24 @@ async function installManagedFileView(sourcePath, compatibilityPath) {
       candidate = require('url').fileURLToPath(candidate);
     }
     if (typeof candidate !== 'string') return false;
+    const resolved = path.resolve(candidate);
     // 很多旧源会对 HOME/__dirname 做 recursive mkdir。目录已经由宿主创建，
     // 该操作是无副作用的幂等检查，不能因其包含受保护子项而拒绝。
-    if (path.resolve(candidate) === path.resolve(compatibilityPath)) return false;
+    if (resolved === path.resolve(compatibilityPath)) return false;
+    // 幂等放行（关键）：目标如果已经是一个真实存在的目录，那么 recursive mkdir
+    // 只是「确保目录存在」的无副作用检查——Node 对已存在目录的 recursive mkdir
+    // 直接成功返回，不会创建、覆盖或改写任何条目。旧源（含本例猫源 RG.save→RG.set）
+    // 常对 compatibilityPath 的父目录（nodejs 根）做这种检查；父目录只是因为
+    // 「包含受保护子项」而命中 touchesManagedBoundary，并非真的要写托管文件。
+    // 仅当确认目标是已存在的目录时放行；不存在 / 是普通文件的路径仍走原只读判定，
+    // 写保护边界不因此放宽（恶意新建、覆盖、删除托管目录/文件依旧被拦截）。
+    try {
+      if (typeof nativeStatSync === 'function' && nativeStatSync(resolved).isDirectory()) {
+        return false;
+      }
+    } catch {
+      // 目标不存在或不可 stat：保持既有 touchesManagedBoundary 判定。
+    }
     return touchesManagedBoundary(candidate);
   };
   const redirectedPath = value => managedPackagePath(value) || value;
