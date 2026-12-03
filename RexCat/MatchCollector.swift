@@ -13,10 +13,10 @@ struct SearchProgress: @unchecked Sendable {
     let finished: Bool
 }
 
-/// 进程内搜索失败冷却表：search 抛错（403 / 超时 / 路由缺失）的源 60 秒内不再进入搜索池。
+/// 进程内搜索失败冷却表：search 抛错（403 / 超时 / 路由缺失）的源 20 秒内不再进入搜索池。
 /// - 只被 MatchCollector 的搜索遍历使用，与详情 / 播放链路完全隔离；
 ///   用户点某源播放时仍走该源 /detail /play，不受冷却影响。
-/// - 成功（含空结果）清除失败记录；60 秒到点自动恢复，绝不永久拉黑。
+/// - 成功（含空结果）清除失败记录；20 秒到点自动恢复，绝不永久拉黑。
 /// - NSLock 保护字典，保证 withTaskGroup 并发读写的线程安全。
 /// - v58 B11：曾短暂加入「200 空结果」冷却，因全局单例会污染 media 路径池过滤，
 ///   且 keyword 路径 <8 兜底使其每轮失效，已移除；冷却只表达真实错误。
@@ -24,7 +24,10 @@ private final class SearchCooldown: @unchecked Sendable {
     static let shared = SearchCooldown()
 
     /// 冷却窗口（秒）：短时跳过，到点自动重试。
-    private let window: TimeInterval = 60
+    /// v64：60s → 20s。真机一次搜索曾有约 60 个慢源同时超时；按 60s 冷却，
+    /// 紧接着的下一次搜索只剩 30 余个源入池，正是「越搜越少 / 4K 资源偏少」的
+    /// 放大因素。MiraPlay 原版没有这种跨搜索冷却，缩短窗口更接近其全量重试行为。
+    private let window: TimeInterval = 20
     private let lock = NSLock()
     private var failedAt: [String: Date] = [:]
 
@@ -107,11 +110,13 @@ final class MatchCollector {
     /// 单源临时候选池上限，控内存；排序阶段再截到 perSourceLimit。
     /// v50：8→24；v60：24→72，必须 ≥ perSourceLimit 才能取满 top-60。
     static let perSourceBucketCap = 72
-    /// 全局预算（秒）：仅作诊断语义，不再触发任何 deadline 取消。
-    /// 单源生命周期由搜索专用会话 Net.searchSession 的 20s 请求超时独立掌控
-    /// （v51：10s→20s，正片源 / 网盘 / 直链类慢源 10s 内常来不及返回就被冷却，
-    ///  只剩秒回无关内容的直播源灌满结果；详情 / 播放仍走 Net.session 的长超时）。
-    static let defaultTimeout: TimeInterval = 30
+    /// 全局预算（秒）：仅作停止接收的边界，不再 cancel 在途源。
+    /// 单源生命周期由搜索专用会话 Net.searchSession 的 30s 请求超时独立掌控
+    /// （v64：20s→30s；v51 的 20s 与站点脚本 axios 超时撞车）。
+    /// 本值必须大于单源超时，否则最慢的源刚返回就会被 `Date() >= deadline`
+    /// 挡在接收循环之外，等于白等 30s。提到 45s 留出接收余量；
+    /// 详情 / 播放仍走 Net.session 的长超时，不受影响。
+    static let defaultTimeout: TimeInterval = 45
 
     /// v60：不通过关键词准入条目的排序惩罚分。
     /// 必须远大于单条满分上限（matchScore 100 + preferred 10 + node 3 = 113），
@@ -178,7 +183,7 @@ final class MatchCollector {
             }
         }
 
-        // 失败冷却：403 / 超时的源在 60 秒内跳过，避免每次都拖慢搜索；
+        // 失败冷却：403 / 超时的源在 20 秒内跳过，避免每次都拖慢搜索；
         // 冷却只作用于搜索池，用户点某源播放时仍走该源 /detail /play。
         let pool = bridge.searchPool(sources, onlyActive: false)
             .filter { !SearchCooldown.shared.isCooling($0.key) }
@@ -224,7 +229,7 @@ final class MatchCollector {
                                     title: title, source: source, items: items
                                 ))
                             } catch {
-                                // 抛错即视为失败（403 / 超时），进入 60 秒冷却；
+                                // 抛错即视为失败（403 / 超时），进入 20 秒冷却；
                                 // 但批级 deadline 主动 cancelAll 造成的取消不算失败，避免误伤慢源。
                                 if !Task.isCancelled {
                                     SearchCooldown.shared.markFailure(source.key)
@@ -388,7 +393,7 @@ final class MatchCollector {
 
         // searchPool 已过滤 searchable / 低质源；订阅模式下所有 node 源同 tier，
         // 内置白名单不再造成偏移，排序退化为 pool 位次 + 名称。
-        // 失败冷却的源（403 / 超时）暂时跳过，60 秒后自动恢复尝试。
+        // 失败冷却的源（403 / 超时）暂时跳过，20 秒后自动恢复尝试。
         // 显式硬化：配置站点即使混进 sources 也绝不进入关键词搜索池。
         let allNodeSources = bridge.searchPool(sources, onlyActive: false)
             .filter { $0.isNodeSource && $0.searchable == 1 && !$0.isConfigSite }
@@ -408,7 +413,7 @@ final class MatchCollector {
         let routeMisses = RouteMissCounter()
 
         // v50 透传式搜索：一次性 fan-out 全部源，无分批 / 无哨兵 / 无 cancelAll。
-        // 每源按搜索会话 Net.searchSession 的 20s 请求超时独立生死（v51：10s→20s）；
+        // 每源按搜索会话 Net.searchSession 的 30s 请求超时独立生死（v64：20s→30s）；
         // group.next() 按完成顺序接收，快源先入桶先上屏，慢源后到不丢。
         // deadline 只用于停止继续接收，不 cancel 在途源；速度体验靠逐源增量 progress +
         // 「全部 X/Y」反馈解决，不靠砍超时。

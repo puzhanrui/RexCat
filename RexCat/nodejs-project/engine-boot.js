@@ -3,7 +3,7 @@
  *
  * v62 起猫源只在 source-worker-runtime.js 的 Worker 内加载；本文件不再是宿主，
  * 只负责「不改猫源一个字节」的原生 API 包裹：输出限流 / 网络对象摘要 /
- * TLS 绕过 / 出站超时下限 / WASM 能力检测 / sql.js 内存兜底 / instanceTag 响应头。
+ * TLS 绕过 / WASM 能力检测 / sql.js 内存兜底 / instanceTag 响应头。
  * 宿主与 19789 控制端点、Worker 生命周期全部在 catflix-host.js。
  *
  * 与 v61 相比删除（v62 宿主化）：installHostBridge（其 Module._load hook 是主线程
@@ -481,24 +481,26 @@ function installInstanceTagHeader() {
 }
 
 // ============================================================================
-// v30：订阅猫源出站请求保护——TLS 证书校验绕过 + 最小超时下限
+// v30：订阅猫源出站请求保护——TLS 证书校验绕过。
 // 用户已确认猫源可用（同一订阅在别催了 / MiraPlay 正常），失败根因在引擎层：
 //   1) 源站证书过期 → NodeMobile 内置 CA 拒接 → CERT_HAS_EXPIRED
-//   2) 猫源 index.js 内 axios 硬编码 15s → 源站稍慢即 ECONNABORTED / 请求超时
-// 两项都只对 Node 出站请求生效：本地 /health 是 Swift URLSession 轮询的本机
-// HTTP 服务（Node 侧为 ServerResponse），既不走 TLS 校验，也不经过
-// ClientRequest/Socket.prototype.setTimeout，故就绪判定完全不受影响。
+// 该项只对 Node 出站请求生效：本地 /health 是 Swift URLSession 轮询的本机
+// HTTP 服务（Node 侧为 ServerResponse），不经过 TLS 校验，故就绪判定不受影响。
 // 全程 fail-open + Symbol 幂等守卫：任一环节失败只打日志，绝不 abort 猫源启动。
+//
+// v64（对齐 MiraPlay 原版）：删除自研出站 timeout floor。
+// 依据：axios 1.20.0 在 req.setTimeout(timeout, handleTimeout) 之外，还会为原生传输
+// 额外起一个全局 wall-clock 定时器 connectPhaseTimer = setTimeout(handleTimeout, timeout)。
+// 只包裹 ClientRequest/Socket.prototype.setTimeout 无法改变这个全局定时器的触发时刻，
+// 真机日志仍报 "timeout of 15000ms exceeded" 即为直接证据。
+// v33 曾尝试 hook 全局 setTimeout（路径A），真机证实会被静态绑定绕过且误伤源站定时器，
+// 已删除；继续保留路径B 只会制造 30s/20s 两套假阈值，故本层与 Worker 层一并移除。
+// 慢源的等待时间改由 Swift 搜索会话统一掌控（见 Net.searchSession / NodeCatClient）。
 // ============================================================================
 
 // 用 Symbol.for 全局注册表：即使 engine-boot 被重复 require（模块重新执行），
 // 守卫仍是同一个 Symbol，跨加载也保持幂等，绝不重复包裹原型方法。
 const CATFLIX_TLS_BYPASS_GUARD = Symbol.for('catflix.tls.bypass.guard');
-const CATFLIX_TIMEOUT_FLOOR_GUARD = Symbol.for('catflix.timeout.floor.guard');
-const CATFLIX_TIMEOUT_FLOOR_MS = 30_000;
-// v33：删除路径A（globalThis.setTimeout 白名单 hook）——真机证实被静态绑定绕过、
-// 且有误伤源站自身定时器的风险。搜索超时已下沉到 Swift URLSession 每源独立 12s。
-// 仅保留路径B（ClientRequest/Socket.prototype.setTimeout floor 30s）作兜底。
 
 /// v30-1：为订阅猫源绕过 TLS 证书校验。
 /// 这是用户为使用过期 / 自签名证书源站主动选择的行为，与 MiraPlay 的
@@ -576,58 +578,9 @@ function installTLSVerificationBypass() {
   }
 }
 
-/// v30-2：给 Node 出站请求的最小超时设下限（30s）。
-/// 猫源 index.js 内 axios 硬编码 15s，源站稍慢即 ECONNABORTED；
-/// hook ClientRequest / Socket 的 setTimeout：0 < t < 30000 → 提升到 30000。
-/// 0 / undefined / 非数 / 非有限值原样保留（0 表示调用方显式不设超时）。
-function installHTTPTimeoutFloor() {
-  try {
-    if (globalThis && globalThis[CATFLIX_TIMEOUT_FLOOR_GUARD]) { return 'already'; }
-
-    function lift(msecs) {
-      if (typeof msecs !== 'number' || !Number.isFinite(msecs) || msecs <= 0) { return msecs; }
-      return msecs < CATFLIX_TIMEOUT_FLOOR_MS ? CATFLIX_TIMEOUT_FLOOR_MS : msecs;
-    }
-    function patchSetTimeout(proto) {
-      if (!proto || typeof proto.setTimeout !== 'function') { return false; }
-      if (proto.setTimeout[CATFLIX_TIMEOUT_FLOOR_GUARD]) { return false; }
-      const original = proto.setTimeout;
-      const patched = function () {
-        const args = Array.prototype.slice.call(arguments);
-        try { args[0] = lift(args[0]); } catch (e) {}
-        return Reflect.apply(original, this, args);
-      };
-      Object.defineProperty(patched, CATFLIX_TIMEOUT_FLOOR_GUARD, { value: true });
-      try { proto.setTimeout = patched; return true; } catch (e) { return false; }
-    }
-
-    let installed = 0;
-    // 路径B（v30 保留）：ClientRequest / Socket.setTimeout。搜索不再依赖它，
-    // 但对未打包源及详情/播放链路的慢请求仍有兜底价值，且无误伤记录。
-    try {
-      const httpMod = require('http');
-      if (patchSetTimeout(httpMod.ClientRequest && httpMod.ClientRequest.prototype)) { installed += 1; }
-    } catch (e) {}
-    try {
-      const netMod = require('net');
-      if (patchSetTimeout(netMod.Socket && netMod.Socket.prototype)) { installed += 1; }
-    } catch (e) {}
-
-    if (globalThis) { globalThis[CATFLIX_TIMEOUT_FLOOR_GUARD] = true; }
-    console.error(`${CATFLIX_PROBE_TAG} 出站请求超时下限 ${CATFLIX_TIMEOUT_FLOOR_MS}ms 已安装`
-      + `（路径B ${installed}/2 个原型；搜索超时已下沉 Swift 12s）`
-      + `；本地 /health 不经此路径，不受影响`);
-    return installed > 0 ? 'installed' : 'no-prototype';
-  } catch (e) {
-    console.error(`${CATFLIX_PROBE_TAG} 超时下限安装失败:`, e && (e.stack || e.message || e));
-    return 'failed';
-  }
-}
-
-
 // ============================================================================
 // v62 installAll：仅安装垫片，不再触碰宿主 / 控制端点 / 猫源加载。
-// 顺序：输出限流 → 网络摘要 → 探针 → TLS/超时 → wasm/sql/instanceTag。
+// 顺序：输出限流 → 网络摘要 → 探针 → TLS → wasm/sql/instanceTag。
 // --require 保证这些包裹在 catflix-host.js（argv[1]）加载前生效；Worker 内由
 // catflix-compat-shims.js 提供同一组能力（Worker 不继承 --require）。
 // ============================================================================
@@ -638,18 +591,16 @@ function installHTTPTimeoutFloor() {
   try { printProbeRuntime(); } catch (e) {}
 
   let tlsBypassState = 'skipped';
-  let timeoutFloorState = 'skipped';
   let wasmStubState = 'skipped';
   let sqlHookState = 'skipped';
   let tagState = 'skipped';
   try { tlsBypassState = installTLSVerificationBypass(); } catch (e) {}
-  try { timeoutFloorState = installHTTPTimeoutFloor(); } catch (e) {}
   try { wasmStubState = installWebAssemblyStubIfNeeded(); } catch (e) {}
   try { sqlHookState = installSQLModuleFallbackIfNeeded(); } catch (e) {}
   try { tagState = installInstanceTagHeader(); } catch (e) {}
   try {
     console.error(`${CATFLIX_PROBE_TAG} shims: wasmStub=${wasmStubState} sqlLoadHook=${sqlHookState} `
-      + `instanceTag=${tagState} tlsBypass=${tlsBypassState} timeoutFloor=${timeoutFloorState}`);
+      + `instanceTag=${tagState} tlsBypass=${tlsBypassState} timeoutFloor=disabled(align-miraplay)`);
   } catch (e) {}
 
   try {

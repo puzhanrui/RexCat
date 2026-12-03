@@ -111,11 +111,14 @@ final class NodeCatClient {
         return decodeList(data)
     }
 
-    /// v51：单源搜索超时（秒）。透传式搜索 + 全并发 + 逐源增量：
-    /// 快源 0.3-3s 先出，慢源最多 20s 自行放弃（v50 的 10s → 20s），
-    /// 与 Net.searchSession.timeoutIntervalForRequest 一致，正片 / 网盘 / 直链慢源不再被误杀。
-    /// 仅用于 search；详情 /play /config 走 call/post 默认 8s，播放链路不受影响。
-    private static let searchTimeout: TimeInterval = 20
+    /// v64：单源搜索超时（秒）。透传式搜索 + 全并发 + 逐源增量：
+    /// 快源 0.3-3s 先出，慢源最多 30s 自行放弃。
+    /// 20s 与部分站点脚本的 axios 超时（wexaitiantang=20s、zhinan4k=15s）撞车：
+    /// Swift 侧先切断会让这些源永远拿不到自己的响应，也被计入 20s 失败冷却。
+    /// 提到 30s 与 Net.searchSession.timeoutIntervalForRequest 严格一致，
+    /// 给站点脚本留出完整窗口；仅用于 search，详情 /play /config 仍走默认 8s，
+    /// 播放链路不受影响。
+    private static let searchTimeout: TimeInterval = 30
 
     // v34：仅详情接口提高超时并做一次瞬时失败重试；搜索 / 播放 / 站点清单全部沿用原策略。
     /// 详情单请求超时（秒）：慢源详情解析常比 8s 略长，放宽到 15s。
@@ -346,7 +349,7 @@ final class NodeCatClient {
         guard let url = URL(string: baseURL + encodedPath) else { throw NodeError.badURL }
         var req = URLRequest(url: url)
         req.httpMethod = method
-        // 默认 8s 供详情 / 播放 / 站点清单复用；搜索显式传 20s（v51，与 searchTimeout 一致）。
+        // 默认 8s 供详情 / 播放 / 站点清单复用；搜索显式传 30s（v64，与 searchTimeout 一致）。
         req.timeoutInterval = timeout
         if method == "POST" {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")

@@ -4,8 +4,14 @@
  * MiraPlay 的 source-worker-runtime.js 运行在 Worker 内，不会继承主线程的
  * `--require=engine-boot.js`。本模块把 engine-boot.js 里那批「不改猫源一个字节、
  * 只包裹原生 API」的垫片原样搬到 Worker 进程，保证切源后新 Worker 里的猫源
- * 仍具备：TLS 校验绕过、出站请求超时下限、WASM 能力检测、sql.js 内存兜底、
+ * 仍具备：TLS 校验绕过、WASM 能力检测、sql.js 内存兜底、
  * instanceTag 响应头注入、messageToDart 兜底。
+ *
+ * v64（对齐 MiraPlay 原版）：移除自研出站 timeout floor。axios 1.20.0 在
+ * req.setTimeout 之外还会起全局 wall-clock 定时器 setTimeout(handleTimeout, config.timeout)，
+ * 只包裹 ClientRequest/Socket.prototype.setTimeout 无法改变实际超时（真机仍报
+ * timeout of 15000ms exceeded）。MiraPlay 原版无此 hook，本模块一并移除，
+ * 慢源等待统一交给 Swift 搜索会话掌控。
  *
  * 全部 fail-open + 全局 Symbol 幂等：任一环节失败只打日志，绝不 abort 猫源。
  * 本模块同时可供主线程 --require（engine-boot 保留自己的一份）与 Worker 使用，
@@ -15,12 +21,9 @@
 
 const CATFLIX_PROBE_TAG = '[engine-boot][CATFLIX_PROBE]';
 const CATFLIX_TLS_BYPASS_GUARD = Symbol.for('catflix.tls.bypass.guard');
-const CATFLIX_TIMEOUT_FLOOR_GUARD = Symbol.for('catflix.timeout.floor.guard');
 const CATFLIX_TAG_GUARD = Symbol.for('catflix.instance.tag.guard');
 const CATFLIX_LOAD_GUARD = Symbol.for('catflix.sql.load.guard');
 const CATFLIX_MESSAGE_GUARD = Symbol.for('catflix.messageToDart.guard');
-// v62：Worker 内出站超时下限统一 20s（与「搜索 20s 超时」特性同量级）。
-const CATFLIX_TIMEOUT_FLOOR_MS = 20_000;
 
 function safeLog(message) {
   try { console.error(`${CATFLIX_PROBE_TAG} ${message}`); } catch (e) {}
@@ -85,44 +88,6 @@ function installTLSVerificationBypass() {
     return 'installed';
   } catch (e) {
     safeLog('worker: TLS 绕过安装失败 ' + (e && e.message || e));
-    return 'failed';
-  }
-}
-
-/// v30-2：给 Node 出站请求的 setTimeout 设 20s 下限。0/undefined 原样保留。
-function installHTTPTimeoutFloor() {
-  try {
-    if (globalThis && globalThis[CATFLIX_TIMEOUT_FLOOR_GUARD]) { return 'already'; }
-    function lift(msecs) {
-      if (typeof msecs !== 'number' || !Number.isFinite(msecs) || msecs <= 0) { return msecs; }
-      return msecs < CATFLIX_TIMEOUT_FLOOR_MS ? CATFLIX_TIMEOUT_FLOOR_MS : msecs;
-    }
-    function patchSetTimeout(proto) {
-      if (!proto || typeof proto.setTimeout !== 'function') { return false; }
-      if (proto.setTimeout[CATFLIX_TIMEOUT_FLOOR_GUARD]) { return false; }
-      const original = proto.setTimeout;
-      const patched = function () {
-        const args = Array.prototype.slice.call(arguments);
-        try { args[0] = lift(args[0]); } catch (e) {}
-        return Reflect.apply(original, this, args);
-      };
-      Object.defineProperty(patched, CATFLIX_TIMEOUT_FLOOR_GUARD, { value: true });
-      try { proto.setTimeout = patched; return true; } catch (e) { return false; }
-    }
-    let installed = 0;
-    try {
-      const httpMod = require('http');
-      if (patchSetTimeout(httpMod.ClientRequest && httpMod.ClientRequest.prototype)) { installed += 1; }
-    } catch (e) {}
-    try {
-      const netMod = require('net');
-      if (patchSetTimeout(netMod.Socket && netMod.Socket.prototype)) { installed += 1; }
-    } catch (e) {}
-    if (globalThis) { globalThis[CATFLIX_TIMEOUT_FLOOR_GUARD] = true; }
-    safeLog(`worker: 出站超时下限 ${CATFLIX_TIMEOUT_FLOOR_MS}ms 已安装（${installed}/2）`);
-    return installed > 0 ? 'installed' : 'no-prototype';
-  } catch (e) {
-    safeLog('worker: 超时下限安装失败 ' + (e && e.message || e));
     return 'failed';
   }
 }
@@ -295,7 +260,7 @@ function installWorkerShims(options) {
     || '';
   const states = {
     tls: installTLSVerificationBypass(),
-    timeout: installHTTPTimeoutFloor(),
+    timeout: 'disabled(align-miraplay)',
     wasm: detectWebAssembly(),
     sql: installSQLModuleFallbackIfNeeded(),
     tag: installInstanceTagHeader(instanceTag),
@@ -309,7 +274,6 @@ function installWorkerShims(options) {
 module.exports = {
   installWorkerShims,
   installTLSVerificationBypass,
-  installHTTPTimeoutFloor,
   detectWebAssembly,
   installSQLModuleFallbackIfNeeded,
   installInstanceTagHeader,

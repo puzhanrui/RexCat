@@ -86,7 +86,7 @@ final class ApiService {
             URLQueryItem(name: "pg", value: "\(page)")
         ]
         guard let url = components.url else { throw URLError(.badURL) }
-        // v50：仅搜索改走 10s 短超时会话，避免慢源拖慢整批；详情 / 播放仍用 Net.session。
+        // v64：仅搜索走 30s 会话（v50 10s → v51 20s → v64 30s），给慢源完整窗口；详情 / 播放仍用 Net.session。
         let (data, _) = try await Net.searchSession.data(from: url)
         let response = try JSONDecoder().decode(VodListResponse.self, from: data)
         return response.list

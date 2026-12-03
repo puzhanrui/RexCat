@@ -34,16 +34,19 @@ enum Net {
         return URLSession(configuration: cfg, delegate: TrustAllDelegate.shared, delegateQueue: nil)
     }()
 
-    /// 搜索专用会话（v51）：请求 20s / 整体资源 45s。
-    /// v50 的 10s 请求超时会把网盘 / 直链类正片源在返回前判超时 → 60s 冷却 → 不入桶，
-    /// 结果只剩秒回无关内容的直播源；放宽到 20s 让慢正片源有机会返回。
+    /// 搜索专用会话（v64）：请求 30s / 整体资源 60s。
+    /// v51 的 20s 请求超时与站点脚本自身的 axios 超时撞车（如 wexaitiantang 正是 20s），
+    /// 真机日志出现同一秒约 60 次「请求超时」，慢的 4K / 网盘源在站点脚本返回前就被
+    /// Swift 侧切断 → 冷却 → 不入桶，这是「RexCat 比 MiraPlay 搜得少」的直接可控原因。
+    /// 放宽到 30s 给站点脚本留出完整超时窗口（15s / 20s 两类都能先返回），
+    /// 与 NodeCatClient.searchTimeout 保持一致。
     /// ephemeral + 无缓存，避免命中过期快照；证书放行必须复用 TrustAllDelegate.shared，
     /// 否则自签名 / 新证书链猫源在 iOS 15.3 上连不上。
     /// 订阅下载 / 详情 / 播放仍用 Net.session 的 30s / 300s 长超时，互不干扰。
     static let searchSession: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 20
-        cfg.timeoutIntervalForResource = 45
+        cfg.timeoutIntervalForRequest = 30
+        cfg.timeoutIntervalForResource = 60
         cfg.urlCache = nil
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         return URLSession(configuration: cfg, delegate: TrustAllDelegate.shared, delegateQueue: nil)
