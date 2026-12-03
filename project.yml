@@ -1,0 +1,57 @@
+name: RexCat
+
+options:
+  bundleIdPrefix: com.rexcat
+  deploymentTarget:
+    iOS: "15.0"
+  createIntermediateGroups: true
+
+targets:
+  RexCat:
+    type: application
+    platform: iOS
+    deploymentTarget: "15.0"
+    settings:
+      # 新 Bundle ID 与旧版 com.catflix.app 共存；PRODUCT_NAME 保持 RexCat
+      # （scheme / archive / RexCat.ipa 与构建脚本均依赖它，禁止改动）。
+      PRODUCT_BUNDLE_IDENTIFIER: com.rexcat.app
+      PRODUCT_NAME: RexCat
+      INFOPLIST_FILE: RexCat/Info.plist
+      SWIFT_VERSION: "5.9"
+      TARGETED_DEVICE_FAMILY: "1,2"
+      CODE_SIGNING_ALLOWED: NO
+      CODE_SIGNING_REQUIRED: NO
+      ENTITLEMENTS_REQUIRED: NO
+      ENABLE_BITCODE: NO
+      FRAMEWORK_SEARCH_PATHS:
+        - "$(PROJECT_DIR)/Vendor/NodeMobile.xcframework/ios-arm64"
+      LD_RUNPATH_SEARCH_PATHS:
+        - "$(inherited) @executable_path/Frameworks"
+    sources:
+      - path: RexCat
+        excludes:
+          - Info.plist
+          - "*.md"
+    resources:
+      # 显式声明关键 Node 资源，避免 folder 类型在某些 XcodeGen 版本把子目录
+      # 文件平铺/漏打包。这些文件会被放到 bundle 根目录，NodeRunner 按此查找。
+      - path: RexCat/nodejs-project/source/index.js
+      - path: RexCat/nodejs-project/engine-boot.js
+      # v62 Worker 运行时：宿主 + 6 个照抄自 MiraPlay 的 Worker JS + 兼容垫片。
+      - path: RexCat/nodejs-project/catflix-host.js
+      - path: RexCat/nodejs-project/catflix-compat-shims.js
+      - path: RexCat/nodejs-project/source-runtime-protocol.js
+      - path: RexCat/nodejs-project/source-worker-host.js
+      - path: RexCat/nodejs-project/source-worker-child-guard.js
+      - path: RexCat/nodejs-project/source-worker-runtime.js
+      - path: RexCat/nodejs-project/node-output-guard.js
+      - path: RexCat/nodejs-project/node-network-serialization-guard.js
+      - path: RexCat/nodejs-project/sites.json
+    dependencies:
+      # 关键：link: false —— 不做静态 LC_LOAD_DYLIB 链接，避免 App 启动的 dyld 阶段
+      # 强制加载 framework 导致签名校验失败闪退。framework 仍 embed 进包，
+      # 由 NodeRunner 通过 dlopen 在用户点猫源时按需加载。
+      - framework: Vendor/NodeMobile.xcframework/ios-arm64/NodeMobile.framework
+        embed: true
+        link: false
+        codeSign: false

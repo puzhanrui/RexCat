@@ -1,0 +1,10 @@
+build/
+*.xcodeproj
+.DS_Store
+*.ipa
+Payload/
+*.xcarchive
+RexCat.xcodeproj/
+
+# NodeMobile.framework 使用 MiraPlay 已验证版本，内置在 Vendor/ 随仓库分发，
+# 不再由 CI 下载官方旧版。因此这里不再忽略 Vendor/。
