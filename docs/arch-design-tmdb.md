@@ -434,7 +434,7 @@ sequenceDiagram
 | `project.yml` | `PRODUCT_BUNDLE_IDENTIFIER` | `com.catflix.app` | **`com.catflix.catflix`** | 新 Bundle ID，与旧版共存（PRD 建议值，待主理人确认） |
 | `project.yml` | `PRODUCT_NAME` | `CatFlix` | **保持 `CatFlix`** | ⚠️ 不改！scheme / archive / `.app` / `.ipa` 名与构建脚本均依赖它 |
 | `project.yml` | `options.bundleIdPrefix` | `com.catflix` | 保持 | 被显式 `PRODUCT_BUNDLE_IDENTIFIER` 覆盖，无需改 |
-| `Info.plist` | `CFBundleDisplayName` | `RexCat` | **`catflix`**（小写） | 桌面显示名 |
+| `Info.plist` | `CFBundleDisplayName` | `RxxCat` | **`catflix`**（小写） | 桌面显示名 |
 | `Info.plist` | `CFBundleName` | `$(PRODUCT_NAME)` | 保持 | 内部 bundle 名，避免产物名变化 |
 | `Info.plist` | `CFBundleIdentifier` | `$(PRODUCT_BUNDLE_IDENTIFIER)` | 保持变量引用 | 只需改 `project.yml` 一处即两处一致 |
 | `Info.plist` | `CFBundleShortVersionString` | `1.4` | 建议 `2.0`（待确认） | 标识大版本切换 |

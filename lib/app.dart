@@ -121,7 +121,7 @@ class _CatFlixAppState extends State<CatFlixApp> {
       builder: (context, _) {
         final settings = AppSettings.instance;
         return MaterialApp(
-          title: 'RexCat',
+          title: 'RxxCat',
           debugShowCheckedModeBanner: false,
           // R76：固定中文，文本选择工具栏等系统文案全中文。
           locale: _kAppLocale,
@@ -173,7 +173,7 @@ class _CatFlixAppState extends State<CatFlixApp> {
   MaterialApp _buildBootErrorApp() {
     final canContinue = widget.store != null && widget.manager != null;
     return MaterialApp(
-      title: 'RexCat 启动诊断',
+      title: 'RxxCat 启动诊断',
       debugShowCheckedModeBanner: false,
       // R76：与正常 App 同一中文 locale（本页 SelectableText 长按
       // 复制菜单同样中文化）。
@@ -209,7 +209,7 @@ class BootErrorPage extends StatelessWidget {
   Widget build(BuildContext context) {
     final failure = report.failure;
     final buffer = StringBuffer()
-      ..writeln('RexCat v1 启动诊断')
+      ..writeln('RxxCat v2 启动诊断')
       ..writeln('（首帧渲染前发生异常，请截图本页或复制全文反馈）')
       ..writeln()
       ..writeln('【失败阶段】${failure?.phase ?? '未知'}')

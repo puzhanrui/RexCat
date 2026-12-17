@@ -1,4 +1,4 @@
-name: Build RexCat TrollStore IPA
+name: Build RxxCat TrollStore IPA
 
 on:
   push:
@@ -12,7 +12,7 @@ on:
       asset_name:
         description: 'IPA asset filename in the release'
         required: false
-        default: 'RexCat-v1.ipa'
+        default: 'RxxCat-v2.ipa'
         type: string
 
 permissions:
@@ -72,13 +72,13 @@ jobs:
           ls -lh Vendor/NodeMobile.xcframework/ios-arm64/NodeMobile.framework/
 
       # 版本号 v64 全同步断言（v55 漏改教训）。
-      - name: Verify RexCat version consistency
+      - name: Verify RxxCat version consistency
         run: |
           set -e
           grep -q 'CFBundleVersion' ios/Runner/Info.plist
           B=$(grep -A1 'CFBundleVersion' ios/Runner/Info.plist | grep string | sed 's/[^0-9]//g')
           echo "Info.plist CFBundleVersion=$B"
-          test "$B" = "1" || { echo "ERROR: Info.plist 版本不是 1"; exit 1; }
+          test "$B" = "2" || { echo "ERROR: Info.plist 版本不是 2"; exit 1; }
           grep -q 'version: 1.0.1+2' pubspec.yaml || { echo "ERROR: pubspec version 不同步"; exit 1; }
           grep -q 'PRODUCT_BUNDLE_IDENTIFIER = com.rexcat.app;' ios/Runner.xcodeproj/project.pbxproj || { echo "ERROR: Bundle ID 被改"; exit 1; }
 
@@ -155,16 +155,16 @@ jobs:
           mkdir -p build/Payload
           cp -R "$APP" build/Payload/
           cd build
-          zip -qry RexCat.ipa Payload
-          shasum -a 256 RexCat.ipa
+          zip -qry RxxCat.ipa Payload
+          shasum -a 256 RxxCat.ipa
           cd ..
-          echo "IPA ready: build/RexCat.ipa"
+          echo "IPA ready: build/RxxCat.ipa"
 
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
         with:
-          name: RexCat-v1-TrollStore-IPA
-          path: build/RexCat.ipa
+          name: RxxCat-v2-TrollStore-IPA
+          path: build/RxxCat.ipa
           if-no-files-found: error
           retention-days: 30
 
@@ -173,11 +173,11 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ inputs.release_tag || vars.REXCAT_RELEASE_TAG }}
-          IPA_NAME: ${{ inputs.asset_name || 'RexCat-v1.ipa' }}
+          IPA_NAME: ${{ inputs.asset_name || 'RxxCat-v2.ipa' }}
         run: |
           set -e
           if [ -z "$RELEASE_TAG" ]; then echo "No release tag, skip."; exit 0; fi
-          cp build/RexCat.ipa "build/$IPA_NAME"
+          cp build/RxxCat.ipa "build/$IPA_NAME"
           RELEASE_ID=""
           for i in 1 2 3 4 5 6 7 8; do
             REL=$(curl -s -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \

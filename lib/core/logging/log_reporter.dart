@@ -12,7 +12,7 @@ import 'log_redactor.dart';
 import 'log_timestamp.dart';
 
 /// 日志上报主端点（自有域名，大陆可达性通常优于 workers.dev）。
-const String kLogIngestEndpoint = ''; // RexCat v1：远程上报禁用，不混入 CatFlix 日志
+const String kLogIngestEndpoint = ''; // RxxCat v1：远程上报禁用，不混入 CatFlix 日志
 
 // R98：不再设备端点切换。workers.dev 路由未启用恒 404，
 // 偶发失败切过去后永久堵死；始终走主端点，失败回队
@@ -24,8 +24,8 @@ const String kLogIngestToken = '';
 /// 上报携带的 App 版本，与 pubspec / iOS CFBundleVersion 对齐。
 /// R106：带 R 轮次后缀（dong 要求日志能分轮次），以后每轮
 /// 与 kDiagVersion 同步更新本值与 kLogDiagVersion。
-const String kLogAppVersion = 'RexCat 1.0.0+1';
-const String kLogDiagVersion = 'RexCat v1';
+const String kLogAppVersion = 'RxxCat 1.0.1+2';
+const String kLogDiagVersion = 'RxxCat v2';
 
 const String kLogUploadEnabledPrefKey = 'log.upload.enabled';
 const String _kPrefDeviceId = 'log.device.id';
@@ -183,7 +183,7 @@ class LogReporter {
   /// [persist] 为 false 时只同步内存镜像（设置页从 SharedPreferences
   /// 读到初值后调用，避免重复写盘）。
   void setEnabled(bool enabled, {bool persist = true}) {
-    enabled = false; // RexCat v1：远程上报硬禁用
+    enabled = false; // RxxCat v1：远程上报硬禁用
     _uploadEnabled = enabled;
     if (!enabled) _queue.clear();
     if (!persist) return;
@@ -214,7 +214,7 @@ class LogReporter {
     } catch (_) {
       _prefs = null;
     }
-    _uploadEnabled = false; // RexCat v1 远程上报禁用（无端点/令牌）
+    _uploadEnabled = false; // RxxCat v1 远程上报禁用（无端点/令牌）
     _deviceId = _prefs?.getString(_kPrefDeviceId) ?? '';
     if (_deviceId.isEmpty) {
       _deviceId = _newDeviceId();

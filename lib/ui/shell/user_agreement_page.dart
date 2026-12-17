@@ -20,7 +20,7 @@ class UserAgreementPage extends StatelessWidget {
         padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
         children: [
           Text(
-            'RexCat $kDiagVersion',
+            'RxxCat $kDiagVersion',
             style: const TextStyle(fontSize: 17, fontWeight: FontWeight.bold),
           ),
           const SizedBox(height: 16),

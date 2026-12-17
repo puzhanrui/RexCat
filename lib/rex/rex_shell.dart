@@ -26,7 +26,7 @@ import '../ui/settings/general_settings_pages.dart';
 import '../ui/shell/data_storage_page.dart';
 import '../ui/subscribe/sources_page.dart';
 
-// RexCat v2：界面全部按 Rex 参考图/视频重新编写，不沿用 CatFlix 页面。
+// RxxCat v2：界面全部按 Rex 参考图/视频重新编写，不沿用 CatFlix 页面。
 // 底下只接原有数据与引擎（TMDB/豆瓣、猫源搜索、历史收藏、站点清单），
 // 详情与播放暂时仍走既有功能页（无 Rex 画面依据，待补录后重写）。
 
@@ -1283,7 +1283,7 @@ class _SettingsPage extends StatelessWidget {
                     const Icon(Icons.auto_awesome_rounded,
                         color: _ink, size: 26),
                     const SizedBox(width: 10),
-                    const Text('认识 RexCat',
+                    const Text('认识 RxxCat',
                         style: TextStyle(
                             fontSize: 21,
                             fontWeight: FontWeight.w700,
@@ -1298,7 +1298,7 @@ class _SettingsPage extends StatelessWidget {
                   ],
                 ),
                 const SizedBox(height: 16),
-                const Text('让影片发现、观看记录和媒体资源，在 RexCat 相遇。',
+                const Text('让影片发现、观看记录和媒体资源，在 RxxCat 相遇。',
                     style: TextStyle(fontSize: 17, height: 1.45, color: _ink)),
                 const SizedBox(height: 20),
                 SizedBox(
@@ -1354,7 +1354,7 @@ class _SettingsPage extends StatelessWidget {
           ]),
           const SizedBox(height: 22),
           const Center(
-            child: Text('RexCat 1.0.1',
+            child: Text('RxxCat 1.0.1',
                 style: TextStyle(fontSize: 13, color: _sub)),
           ),
         ],

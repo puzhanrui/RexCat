@@ -335,24 +335,24 @@ class _SettingsTabPageState extends State<SettingsTabPage> {
           : null,
     ];
     final aboutRows = <Widget?>[
-      _matches('用户协议', 'RexCat 使用协议')
+      _matches('用户协议', 'RxxCat 使用协议')
           ? _buildRow(
               color: const Color(0xFF5856D6),
               icon: Icons.description_outlined,
               title: '用户协议',
-              subtitle: 'RexCat 使用协议',
+              subtitle: 'RxxCat 使用协议',
               onTap: () => Navigator.of(context).push(
                 MaterialPageRoute<void>(
                     builder: (_) => const UserAgreementPage()),
               ),
             )
           : null,
-      _matches('关于 RexCat', 'RexCat $kDiagVersion · 部署目标 iOS 15.0')
+      _matches('关于 RxxCat', 'RxxCat $kDiagVersion · 部署目标 iOS 15.0')
           ? _buildRow(
               color: const Color(0xFF14B8A6),
               icon: Icons.info_outline,
-              title: '关于 RexCat',
-              subtitle: 'RexCat $kDiagVersion · 部署目标 iOS 15.0',
+              title: '关于 RxxCat',
+              subtitle: 'RxxCat $kDiagVersion · 部署目标 iOS 15.0',
               onTap: null,
               showChevron: false,
             )

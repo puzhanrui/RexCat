@@ -343,7 +343,7 @@ class _MainShellState extends State<MainShell> {
             height: 54,
             decoration: selected
                 ? BoxDecoration(
-                    // RexCat：Rex 式选中灰胶囊（深色白 18%，浅色黑 8%）。
+                    // RxxCat：Rex 式选中灰胶囊（深色白 18%，浅色黑 8%）。
                     borderRadius: BorderRadius.circular(27),
                     color: context.isDark
                         ? Colors.white.withOpacity(0.18)
