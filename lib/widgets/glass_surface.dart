@@ -1,0 +1,113 @@
+import 'dart:ui';
+
+import 'package:flutter/material.dart';
+
+import '../core/app_settings.dart';
+import 'theme.dart';
+
+/// R46：全 App 统一的毛玻璃表面（详情页按钮/菜单、选集胶囊、
+/// sheet、播放页按钮共用），对齐 biecuile 参考图：半透明罩 +
+/// 背景模糊 + 细边，而不是实心底。
+///
+/// R87 浅色适配：默认罩/边随主题——深色黑罩白边（与历史
+/// 完全一致，深色零回退），浅色白罩黑边，配语义色文字
+/// （context.text1 等）可读。调用方显式传 [tintColor]/
+/// [borderColor] 时尊重调用方、不随主题：压在海报/视频上
+/// 且子项是固定白字/白图标的调用点应显式传 Colors.black
+/// 黑罩（如播放页圆钮），否则浅色白罩 + 白字不可读。
+///
+/// 布局安全（R39 教训）：本组件不自带尺寸，宽高由调用方用
+/// SizedBox/固定 padding 写死；内部无 Center/Align 裸撑满，
+/// ClipRRect 半径与装饰半径一致，避免 BackdropFilter 溢出裁切区。
+///
+/// R46 设置 → 外观 → 液态玻璃：关时不用 BackdropFilter，改实心罩
+/// （tint 不透明度抬到至少 0.85 保可读），布局尺寸与开时完全一致；
+/// 开关经 AppSettings 监听即时生效。注意底栏胶囊是 main_shell 自有
+/// BackdropFilter、不走本组件，不受此开关影响。
+class GlassSurface extends StatelessWidget {
+  const GlassSurface({
+    super.key,
+    required this.child,
+    this.borderRadius = const BorderRadius.all(Radius.circular(20)),
+    this.tintOpacity = 0.32,
+    this.tintColor,
+    this.sigma = 18,
+    this.borderOpacity = 0.18,
+    this.borderColor,
+    this.padding,
+    this.minLightTintOpacity = 0.72,
+  });
+
+  final Widget child;
+  final BorderRadius borderRadius;
+
+  /// 罩层不透明度：按钮类 ~0.30，菜单/sheet 类 ~0.42 保可读。
+  final double tintOpacity;
+
+  /// 罩层颜色：null（默认）随主题（深黑/浅白）；显式传
+  /// 则尊重调用方（选中态粉色、海报/视频上固定黑罩等）。
+  final Color? tintColor;
+  final double sigma;
+  final double borderOpacity;
+
+  /// 描边颜色：null（默认）随主题（深白/浅黑）；显式传
+  /// 则尊重调用方。
+  final Color? borderColor;
+  final EdgeInsetsGeometry? padding;
+
+  /// R114：浅色面板白罩下限（R88 默认 0.72 防面板
+  /// 发灰）。顶部胶囊等小面积毛玻璃传更低值（如
+  /// 0.50），让模糊透出来不发实；面板类不传保持
+  /// 0.72。深色不受影响。
+  final double minLightTintOpacity;
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: AppSettings.instance,
+      builder: (context, _) {
+        final liquidGlass = AppSettings.instance.liquidGlass;
+        // R87：未显式传色时随主题；显式传色原样尊重。
+        final effectiveTintColor =
+            tintColor ?? (context.isDark ? Colors.black : Colors.white);
+        final effectiveBorderColor =
+            borderColor ?? (context.isDark ? Colors.white : Colors.black);
+        // 关液态玻璃：实心罩，tint 至少 0.85 保文字可读。
+        var effectiveTintOpacity =
+            liquidGlass || tintOpacity >= 0.85 ? tintOpacity : 0.85;
+        // R88：浅色下面板类（tint>0.4 的 sheet/菜单）白罩
+        // 0.42 压在深色遮罩+内容上发灰发蒙（真机截图：
+        // 切换资源/切换平台面板），统一提到至少
+        // minLightTintOpacity（默认 0.72）白毛玻璃；
+        // R114 顶部胶囊传 0.50 让模糊透出；按钮类
+        // ≤0.4 不动，深色全档不动。
+        if (!context.isDark &&
+            tintOpacity > 0.4 &&
+            effectiveTintOpacity < minLightTintOpacity) {
+          effectiveTintOpacity = minLightTintOpacity;
+        }
+        final surface = Container(
+          padding: padding,
+          decoration: BoxDecoration(
+            color: effectiveTintColor.withValues(alpha: effectiveTintOpacity),
+            borderRadius: borderRadius,
+            border: Border.all(
+              color: effectiveBorderColor.withValues(alpha: borderOpacity),
+              width: 0.8,
+            ),
+          ),
+          child: child,
+        );
+        return ClipRRect(
+          borderRadius: borderRadius,
+          child: liquidGlass
+              ? BackdropFilter(
+                  filter: ImageFilter.blur(sigmaX: sigma, sigmaY: sigma),
+                  child: surface,
+                )
+              : surface,
+        );
+      },
+    );
+  }
+}

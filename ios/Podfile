@@ -1,0 +1,52 @@
+platform :ios, '15.0'
+
+# Flutter 3.44.2 / iOS 15.3 兼容（Q4；R29 工具链升级，部署目标仍为 15.0）。
+# media_kit_libs_ios_video 1.0.7 最低 iOS 15.0；Mpv.framework 9.0；均满足。
+# serious_python_darwin 4.x 最低 iOS 13.0，满足；CI 以 SERIOUS_PYTHON_DARWIN_SPM=0
+# 固定走 CocoaPods 路径（本工程未迁移 SPM），勿删 platform 行。
+ENV['COCOAPODS_DISABLE_STATS'] = 'true'
+
+project 'Runner', {
+  'Debug' => :debug,
+  'Profile' => :release,
+  'Release' => :release,
+}
+
+# CI 实证修复（v64）：podhelper 提供 flutter_install_all_ios_pods /
+# flutter_additional_ios_build_settings 等方法，必须先 require 才能调用。
+def flutter_root
+  # CI 中 flutter-action 已注入 FLUTTER_ROOT 环境变量（日志可见），优先用它，
+  # 避免依赖可能被占位内容覆盖的 Generated.xcconfig。
+  env_root = ENV['FLUTTER_ROOT']
+  return env_root if env_root && File.directory?(env_root)
+
+  generated_xcode_build_settings_path = File.expand_path(File.join('..', 'Flutter', 'Generated.xcconfig'), __FILE__)
+  if File.exist?(generated_xcode_build_settings_path)
+    File.foreach(generated_xcode_build_settings_path) do |line|
+      matches = line.match(/FLUTTER_ROOT\=(.*)/)
+      return matches[1].strip if matches
+    end
+  end
+  raise "FLUTTER_ROOT not found (env and Generated.xcconfig). Run flutter pub get before pod install."
+end
+
+require File.expand_path(File.join('packages', 'flutter_tools', 'bin', 'podhelper'), flutter_root)
+
+flutter_ios_podfile_setup
+
+target 'Runner' do
+  # B7：静态链接，降低 embedded framework 签名/Jetsam 风险（真机需验证）。
+  use_frameworks! :linkage => :static
+  use_modular_headers!
+
+  flutter_install_all_ios_pods File.dirname(File.realpath(__FILE__))
+end
+
+post_install do |installer|
+  installer.pods_project.targets.each do |target|
+    flutter_additional_ios_build_settings(target)
+    target.build_configurations.each do |config|
+      config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '15.0'
+    end
+  end
+end

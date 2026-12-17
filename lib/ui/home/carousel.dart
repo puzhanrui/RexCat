@@ -1,0 +1,324 @@
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+
+import '../../core/logging/app_logger.dart';
+import '../../core/models/video_item.dart';
+import '../../widgets/cached_cover_image.dart';
+import '../../widgets/theme.dart';
+
+/// R27：豆瓣图床防盗链需 Referer，否则轮播大图 403 只剩灰占位（录屏实证）。
+/// 与 home_page.dart 的 picHeadersFor 同规则（两文件互相 import 会成环，
+/// 故各留一份）。
+/// R38 F2：只带 Referer 不够（见 home_page.dart 的 R38 F1 注释），
+/// doubanio 域名同时带 Referer 与 iPhone Safari UA。
+/// R40 P2：R38 的 UA 项已删——NetworkImage 用 headers.add() 追加 UA，
+/// 线上会折叠成含 Dart 的双值 UA 被豆瓣 WAF 拒（见 home_page.dart
+/// picHeadersFor 的 R40 注释）；默认 UA 已由 main() 的 HttpOverrides
+/// 换成 iPhone UA，此处只留 Referer，勿加回 'User-Agent'。
+Map<String, String>? _picHeaders(String pic) {
+  if (pic.contains('doubanio.com')) {
+    return const {
+      'Referer': 'https://movie.douban.com/',
+    };
+  }
+  return null;
+}
+
+/// R33：全幅 hero 轮播（对标 biecuile 媒体页）——海报全宽顶到上缘，
+/// 单张全幅（viewportFraction 1.0，无圆角、无标题字：标题是海报 artwork 自带），
+/// 底部渐隐入黑；年/评分/dots 由 home_page 按当前页渲染。
+/// resetKey 变化时归位到第 0 页（切分类防越界）。
+class HeroCarousel extends StatefulWidget {
+  const HeroCarousel({
+    super.key,
+    required this.items,
+    required this.resetKey,
+    this.height = 400,
+    this.onTap,
+    this.onPageChanged,
+    this.autoScroll = true,
+  });
+
+  final List<VideoItem> items;
+  /// 分类/源标识，变化时 controller 跳回 0。
+  final String resetKey;
+  /// 海报区高度（对标截图：375pt 宽屏上约 400pt）。
+  final double height;
+  final void Function(VideoItem item)? onTap;
+  final void Function(int index)? onPageChanged;
+
+  /// R46：轮播自动滚动开关（设置 → 首页与导航）；关时只手动滑动，
+  /// 已武装的 Timer 在 didUpdateWidget 里取消。默认开（原行为）。
+  final bool autoScroll;
+
+  @override
+  State<HeroCarousel> createState() => _HeroCarouselState();
+}
+
+class _HeroCarouselState extends State<HeroCarousel> {
+  /// R42：自动轮播间隔/动画时长。间隔从上一页停稳（或用户松手）起算。
+  static const Duration _autoInterval = Duration(milliseconds: 4500);
+  static const Duration _autoAnimDuration = Duration(milliseconds: 600);
+
+  final PageController _controller = PageController(viewportFraction: 1.0);
+  String _lastResetKey = '';
+
+  /// R42 自动滚动状态机：单次 Timer 用完即弃、每次重新武装（不用
+  /// periodic），故 reset/松手/停稳都只需 cancel+重建，永远至多一个
+  /// Timer，不会叠加。[_autoTimer] 为 null 表示未武装（动画中、用户
+  /// 触摸中或 items<2）。
+  Timer? _autoTimer;
+  /// 当前页（onPageChanged 同步），items 缩短时据此防越界。
+  int _currentPage = 0;
+  /// 落在轮播上的手指个数（多指时全部抬起才算松手）。
+  int _activePointers = 0;
+  /// 自动 animateToPage 进行中，防并发 animate / 重复武装。
+  bool _animating = false;
+
+  bool get _userInteracting => _activePointers > 0;
+  bool get _autoEligible => widget.autoScroll && widget.items.length >= 2;
+
+  /// 取消现有 Timer 后重新武装一个完整间隔（reset、松手、滚动停稳时用）。
+  /// 不满足条件（items<2 / 用户触摸中）时只取消、不武装。
+  void _restartAuto() {
+    _autoTimer?.cancel();
+    _autoTimer = null;
+    // dispose 后迟到的 pointerUp/ScrollEnd 不得再武装 Timer。
+    if (!mounted || !_autoEligible || _userInteracting) return;
+    _autoTimer = Timer(_autoInterval, _advance);
+  }
+
+  /// 仅在未武装且不在动画/触摸中时武装（父级普通 rebuild、动画完成时
+  /// 用）：已有 Timer 时绝不重置，否则 home_page 每次 rebuild（自动翻页
+  /// 本身就会触发）都会把间隔推后。
+  void _ensureAuto() {
+    if (_autoTimer != null || _animating) return;
+    _restartAuto();
+  }
+
+  void _cancelAuto() {
+    _autoTimer?.cancel();
+    _autoTimer = null;
+  }
+
+  /// Timer 到期：前进一页，最后一张 animateToPage(0) 回到第一张。
+  /// 取舍：回绕是 600ms 反向滑过中间页（hero 至多 6 张，是一次快速
+  /// 倒带）；jumpToPage(0) 是生硬切图；无限 itemCount+取模虽能正向
+  /// 无缝回绕，但 reset/缩短/下标映射都变复杂且无真机验证条件，
+  /// 故选简单可靠的 animateToPage(0)。
+  void _advance() {
+    _autoTimer = null;
+    if (!mounted || _userInteracting || _animating) {
+      // 触摸中：松手时 _restartAuto 会重新武装；动画中：动画完成时
+      // _ensureAuto 会武装。此处不补 Timer，避免与那两条路径叠加。
+      return;
+    }
+    final count = widget.items.length;
+    // R46：自动滚动已关（Timer 本应在 didUpdateWidget 取消，此为兜底）。
+    if (!widget.autoScroll || count < 2) return;
+    if (!_controller.hasClients) {
+      // PageView 尚未 attach（items 刚异步到达的极端时序）：隔一个
+      // 间隔再试，而不是就此停摆。
+      _ensureAuto();
+      return;
+    }
+    final current = (_controller.page?.round() ?? _currentPage)
+        .clamp(0, count - 1)
+        .toInt();
+    final next = current + 1 >= count ? 0 : current + 1;
+    _animating = true;
+    _controller
+        .animateToPage(next,
+            duration: _autoAnimDuration, curve: Curves.easeInOut)
+        .whenComplete(() {
+      // 动画被用户拖动打断 / reset 的 jumpToPage 打断时 future 同样
+      // 完成；_ensureAuto 会按当时状态决定是否武装（触摸中则等松手）。
+      _animating = false;
+      if (mounted) _ensureAuto();
+    });
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _lastResetKey = widget.resetKey;
+    // items 可能已就绪（home_page 只在 hero 非空时构建本组件）；
+    // 异步到达的情形由 didUpdateWidget 的长度变化分支武装。
+    _ensureAuto();
+  }
+
+  @override
+  void didUpdateWidget(covariant HeroCarousel oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // R46：自动滚动开关翻转——关转开补武装，开转关取消已武装 Timer
+    // （_autoEligible 已叠加 autoScroll，其余路径不会再误武装）。
+    if (widget.autoScroll != oldWidget.autoScroll) {
+      if (widget.autoScroll) {
+        _ensureAuto();
+      } else {
+        _cancelAuto();
+      }
+    }
+    if (widget.resetKey != _lastResetKey) {
+      _lastResetKey = widget.resetKey;
+      _currentPage = 0;
+      if (_controller.hasClients) _controller.jumpToPage(0);
+      // 归位后从头计时（items<2 时 _restartAuto 只取消不武装）。
+      _restartAuto();
+      return;
+    }
+    final count = widget.items.length;
+    if (count != oldWidget.items.length) {
+      if (count < 2) {
+        _cancelAuto();
+      }
+      if (count > 0 && _currentPage >= count) {
+        // items 缩短到当前页之外：钳到最后一张并跳过去，防越界/空白页。
+        _currentPage = count - 1;
+        if (_controller.hasClients) _controller.jumpToPage(_currentPage);
+        _restartAuto();
+      } else if (count >= 2) {
+        // 空/1 张变多张在此启动；已在跑的 Timer 不重置（数据刷新
+        // 不应无限推后自动滚动）。
+        _ensureAuto();
+      }
+    } else {
+      // 长度与 resetKey 均未变（父级普通 rebuild）：只补武装，不重置。
+      _ensureAuto();
+    }
+  }
+
+  @override
+  void dispose() {
+    // 切 tab 时 shell 销毁本组件：Timer 与 controller 一并释放，
+    // 重建时 initState 重新武装，不泄漏、不叠加。
+    _cancelAuto();
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final items = widget.items;
+    if (items.isEmpty) return SizedBox(height: widget.height, child: _fallback());
+    return SizedBox(
+      height: widget.height,
+      // Listener 只旁听指针、不参与手势竞技：不吞点击、不影响
+      // PageView 拖动与卡片 onTap。手指落下即暂停并取消 Timer，
+      // 全部抬起后重新武装完整间隔。
+      child: Listener(
+        onPointerDown: (_) {
+          _activePointers++;
+          _cancelAuto();
+        },
+        onPointerUp: (_) => _pointerReleased(),
+        onPointerCancel: (_) => _pointerReleased(),
+        // 手动滑动松手后还有惯性停稳过程：ScrollEnd 时再重置一次
+        // 计时，保证手动滑到新页后有完整间隔才被自动推进。
+        // 自动动画的 ScrollEnd 同样触发，与 whenComplete 的
+        // _ensureAuto 只会留下一个 Timer（后者见已有 Timer 即跳过）。
+        // return false 不拦截通知冒泡，保持原有行为。
+        child: NotificationListener<ScrollNotification>(
+          onNotification: (notification) {
+            if (notification.depth == 0 &&
+                notification is ScrollEndNotification &&
+                !_userInteracting) {
+              _restartAuto();
+            }
+            return false;
+          },
+          child: PageView.builder(
+            controller: _controller,
+            itemCount: items.length,
+            onPageChanged: (i) {
+              _currentPage = i;
+              // jumpToPage(0) 也可能触发本回调（reset 时发生在父 build 期间），
+              // 直接 setState 会报 build 期 setState，故统一推迟一帧再通知。
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                if (mounted) widget.onPageChanged?.call(i);
+              });
+            },
+            itemBuilder: (context, i) => _card(items[i]),
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _pointerReleased() {
+    if (_activePointers > 0) _activePointers--;
+    if (!_userInteracting) _restartAuto();
+  }
+
+  Widget _card(VideoItem item) {
+    // R64：hero 优先用 heroPic（TMDB backdrop w780 横幅，标题美术字
+    // 在图内）；空时回落 pic（豆瓣/缓存老数据无 heroPic，走竖版海报
+    // 旧行为，不留白）。
+    final pic = item.heroPic.isNotEmpty ? item.heroPic : item.pic;
+    return GestureDetector(
+      // R53：opaque 让整张 hero（含海报加载中/失败的占位区）都
+      // 命中点按，不依赖子项（图片/渐变层）各自的 hit test。
+      // onTap 由 home_page 传入（带片名跳搜索）；未传时仍为无操作。
+      behavior: HitTestBehavior.opaque,
+      onTap: () => widget.onTap?.call(item),
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          if (pic.isNotEmpty)
+            // R79：磁盘缓存封面——冷启动先显缓存图不等网络；
+            // headers/占位/失败日志与旧 Image.network 一致。
+            CachedCoverImage(
+                url: pic,
+                fit: BoxFit.cover,
+                headers: _picHeaders(pic),
+                placeholder: _fallback(),
+                // R38 F4：失败只记 host + 错误对象（不记完整 URL）；
+                // 可见兜底不变，仍是灰色影片图标。
+                errorBuilder: (_, Object e) {
+                  AppLogger.instance.error(
+                    '[douban-poster] Hero 海报加载失败 host=${Uri.tryParse(pic)?.host ?? '?'} error=$e',
+                    screen: '首页',
+                    operation: 'poster',
+                  );
+                  return _fallback();
+                })
+          else
+            _fallback(),
+          // 底部渐隐入黑：与海报下方黑底、评分/dots 行自然衔接（对标截图）。
+          // R64：改用横幅 backdrop 后底部文字区仍需压暗——渐变提前到
+          // 0.45 起（原 0.55），标题美术字多在中下部，提前起 fade 保证
+          // 年份/评分/dots 行在亮色横幅上可读；home_page 顶部/底部
+          // 叠加渐变仍在，两层叠加不变。
+          Container(
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                // R88：浅色尾端淡出到 pageBg（与 home_page
+                // 叠加渐变同口径），中段仍压暗保白字；
+                // 深色与 R87 逐值一致。
+                stops: context.isDark
+                    ? const [0.45, 1.0]
+                    : const [0.45, 0.85, 1.0],
+                colors: context.isDark
+                    ? const [Colors.transparent, Colors.black]
+                    : [
+                        Colors.transparent,
+                        const Color(0x8C000000),
+                        context.pageBg,
+                      ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _fallback() => Container(
+        // R87：海报占位面随主题（深色 chip 2A2A33，略深于旧 grey800）。
+        color: context.chip,
+        child: Icon(Icons.movie_rounded, size: 48, color: context.text3),
+      );
+}

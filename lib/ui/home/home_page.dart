@@ -1,0 +1,2249 @@
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import '../../api/douban_service.dart';
+import '../../api/tmdb_config.dart';
+import '../../api/tmdb_service.dart';
+import '../../core/app_settings.dart';
+import '../../core/logging/app_logger.dart';
+import '../../core/models/site.dart';
+import '../../core/models/video_item.dart';
+import '../../data/cache_store.dart' show CacheStore;
+import '../../data/live_registry.dart';
+import '../../data/store.dart';
+import '../../data/subscription_manager.dart';
+import '../../engine/runtime.dart';
+import '../../widgets/cached_cover_image.dart';
+import '../../widgets/glass_surface.dart';
+import '../../widgets/theme.dart';
+import '../config/config_page.dart';
+import '../config/config_qr_page.dart';
+import '../detail/video_detail_page.dart';
+import '../live/live_page.dart';
+import '../music/music_keepalive.dart';
+import '../music/music_resources.dart';
+import '../search/search_page.dart';
+import '../tmdb/tmdb_settings_page.dart';
+import 'carousel.dart';
+import 'html_home_page.dart';
+import 'site_home_page.dart';
+import 'home_model.dart';
+import 'source_switch_sheet.dart';
+
+/// 诊断版标识：让真机用户从首页标题一眼读出所装包名（v64-R2 = 回退到 416378d 可用基线）。
+/// R35：修复 cat_host.js 升级不覆盖——R34 的多端口探测引擎真机从未生效，
+/// 原因是 engine_bootstrap 用 if(!exists) 落盘，旧版升级时 tmpDir 残留旧引擎不覆盖。
+/// R37：修复 DEV_HTTP_PORT=控制口19790 导致的换源失败——smdl 类源 listen 端口
+/// 永远取 DEV_HTTP_PORT 且 EADDRINUSE 递归用 x+1 无效，反复 listen 被占用的控制口
+/// 到「源启动超时」(/load 500)。Swift 移除 DEV_HTTP_PORT 设置，源走自身默认端口
+/// 正常递增；唐三/豆儿行为不变。另加 verify 失败诊断(newPort + /config 观测)。
+/// R36：UZN 源伴生 index.config.js 修复——md5/js 订阅换源时尽力下载 index.config.js
+/// 并作为 start(config) 入参传导（下载/缓存/冷启动全链路），修 smdl 类源缺 config 崩溃。
+/// R34：换源验活修复——引擎收集全部上报端口并探测业务口。
+/// R38：合并 R34/R35/R36 到用户 R37 树 + 四项修复（搜索安全区、Trakt 行、
+/// 换源提速、首页海报 UA）；换源链见 source_swapper.dart（O1/O2/O6）。
+/// R33：首页无 AppBar，kDiagVersion 不再显示于首页，仍由设置页引用；协调方统一 bump。
+/// R55：子集/JSON/live 冷启动恢复（联网重建构成）+ 构成缓存
+/// 胶囊保底 + sheet 未激活行可重试 + hero 空时 pill 行保底。
+/// R57：HTML 网页源（整页 WebView + window.fm 桥 + 嗅探）。
+/// R67：纠错——R66 把 R64「切换平台」底弹删了、改成胶囊点按直接
+/// 切换，是错的。biecuile 原视频逐帧实证：点顶部胶囊开「切换平台」
+/// 底弹，弹内点行才切换数据源（见包内 R67-修改说明.md）。本轮
+/// 从 R64 取回 _PlatformSheet 实现恢复到底弹形态；双 pill 外观
+/// 与选中态沿用 R66，点按改为开弹层，不再直接切换。选中态持久化
+/// 见 AppSettings.homeSource；stage 日志见 _switchSource。
+/// R69：再纠错——R68 两枚胶囊都接同一个「切换平台」底弹，是错的。
+/// biecuile 原视频逐帧实证：左胶囊是当前源名（唐三/小白/豆儿），
+/// 点开「切换资源」底弹；右胶囊是当前首页平台（TMDB/豆瓣|首页/
+/// 我的|网盘），点开「切换平台」底弹。两个功能、两个入口、两个
+/// 底弹。本轮拆开：左胶囊显示 Store.activeSourceName（无源时沿用
+/// 既有默认「豆儿」），点按开既有 showSourceSwitchSheet；右胶囊
+/// 显示首页数据源标签（TMDB/豆瓣|首页），点按开 _showPlatformSheet。
+/// 另：视频里两枚胶囊都是半透明黑底白字，无一枚是实心浅灰，
+/// R66 的 0xFF9A9AA0 实底选中态与帧不符，本轮去掉（见 _pillRow）。
+/// R70：hero 底部改视频1 f001 形态——年份独占一行，下方评分行
+/// [TMDB pill] vote_average +（有豆瓣分时）[粉 ✓] 豆瓣分并排；
+/// 豆瓣分只在豆瓣态/豆瓣 feed 给出（remarks 数字）时画，无数据
+/// 不编造。切换平台底弹加列表/九宫格切换（见 _PlatformSheet，
+/// 排布偏好持久化）。
+const String kDiagVersion = 'RexCat v1';
+
+/// R113：平台表 Apple Music 入口判定（源自带站名/
+/// 资源名含 Apple Music）。只有该行改开原生音乐页，
+/// 其他音乐/网页行保持原打开网页行为，不破坏源
+/// 自带内容规则。
+bool _isAppleMusicEntryName(String name) =>
+    name.toLowerCase().contains('apple music');
+
+/// R27：豆瓣图床（img*.doubanio.com）有防盗链，无 Referer 会 403，
+/// 首页海报/轮播此前不带 header 导致整片黑/灰占位（录屏实证）。
+/// R38 F1：只带 Referer 不够——Dart HttpClient 默认发
+/// `User-Agent: Dart/<ver>`，图床疑似因此拒/挂图片请求（搜索页
+/// 不带任何 header 反而能出图）。R38 在这里补了 iPhone Safari UA，
+/// 但 R40 海报审计 + curl 实测证实修错了手段：Flutter NetworkImage
+/// 用 headers.add() 追加 UA，dart:io 已预置的 Dart UA 还在，线上是
+/// 折叠双值 `Dart/3.12 (dart:io),Mozilla/5.0 (iPhone; …)`，豆瓣 WAF
+/// 见 Dart 即拒（img9→418，img3/img2→403，`denied by UA ACL = blacklist`）。
+/// R40 P1：默认 UA 已在 main() 经 HttpOverrides.global 换成同一串
+/// iPhone UA（core/http_client.dart），此处只留 Referer（必要条件：
+/// 无 Referer 时任何 UA 都 418）；'User-Agent' 项已删除，勿加回。
+Map<String, String>? picHeadersFor(String pic) {
+  if (pic.contains('doubanio.com')) {
+    return const {
+      'Referer': 'https://movie.douban.com/',
+    };
+  }
+  return null;
+}
+
+/// 首页（视频 Tab，H01-H06）。首屏只走 TMDB/豆瓣，零 Node（H05）。
+/// R33：对标 biecuile 媒体页——整页黑底、无 AppBar，海报全幅顶到上缘，
+/// pills 悬于海报左上。
+/// R35：标题/年份/评分/dots 叠于海报底部（对标 biecuile 媒体页 hero
+/// 底部居中一列：年份 + 评分 chips + dots）；海报未加载/失败时标题行
+/// 仍在，hero 不留空白；第一栏目标题随之顶到 hero 下方。
+class HomePage extends StatefulWidget {
+  const HomePage({super.key, required this.store, required this.cacheStore});
+
+  final Store store;
+
+  /// R41：首页快照缓存（磁盘版，由 App 在 main() 构造后注入；
+  /// 见 lib/data/cache_store.dart 的 SharedPreferencesPrefs）。
+  final CacheStore cacheStore;
+
+  @override
+  State<HomePage> createState() => _HomePageState();
+}
+
+class _HomePageState extends State<HomePage> {
+  late final HomeModel _model;
+  // R66：去 final——设置页填 key 后返回首页，_loadAll 开头按
+  // 当前 TmdbConfig 重建一次（旧实例仍持建页时的空 key）。
+  late TmdbService _tmdb;
+  late final DoubanService _douban;
+
+  static const List<String> _sections = <String>[
+    TmdbService.sectionWeekly,
+    TmdbService.sectionToday,
+    TmdbService.sectionHotTv,
+    TmdbService.sectionTopMovie,
+  ];
+
+  /// 当前 hero 页（驱动评分行与 dots）。
+  int _heroIndex = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _tmdb = TmdbService.fromConfig(TmdbConfig.instance);
+    _douban = DoubanService();
+    _model = HomeModel(widget.cacheStore, source: _defaultHomeSource());
+    _model.restoreFromCache(_sections);
+    _loadAll();
+  }
+
+  /// R66：默认首页源——上次 pill 选择优先（AppSettings.homeSource，
+  /// main() 启动期已预读）；从未选过时沿用 R41 规则（TMDB 开关
+  /// 开 + 已填 Key → TMDB，否则豆瓣）。TMDB Key 之后被清除也不
+  /// 回退——TMDB 态给诚实空态 + 去设置入口，不悄悄跳源。
+  String _defaultHomeSource() {
+    final saved = AppSettings.instance.homeSource;
+    if (saved == 'tmdb' || saved == 'douban') return saved;
+    final config = TmdbConfig.instance;
+    return config.homeEnabled && config.apiKey.isNotEmpty ? 'tmdb' : 'douban';
+  }
+
+  /// R41（2026-12-08 日志）：加载循环加 mounted 守卫——_loadAll 按顺序
+  /// 拉 4 个栏目，加载中途页面被销毁（切 tab 时 shell 只构建当前页）
+  /// 会关掉 DoubanService/TmdbService 共用的 client，剩余栏目全死
+  ///（「Client is already closed」×2 + 1 个进行中请求被掐断）。
+  /// 守卫后销毁只影响当次正在跑的那一栏（被 refreshSection 兜住、
+  /// 保留旧数据），不再级联杀死后面几栏。
+  Future<void> _loadAll() async {
+    // R66：设置页填 key 后返回首页，旧 _tmdb 仍持建页时的 key——
+    // 每次加载前按当前 TmdbConfig 对齐一次（key 未变不重建，
+    // 进行中的旧请求不受影响；重建后本次即用新 key 拉取）。
+    if (_model.source == 'tmdb' &&
+        _tmdb.apiKey != TmdbConfig.instance.apiKey) {
+      final fresh = TmdbService.fromConfig(TmdbConfig.instance);
+      _tmdb.dispose();
+      _tmdb = fresh;
+    }
+    for (final section in _sections) {
+      if (!mounted) return;
+      await _model.refreshSection(section, () => _fetch(section));
+    }
+  }
+
+  Future<List<VideoItem>> _fetch(String section) {
+    if (_model.source == 'douban') {
+      return _douban.fetch(
+        section == TmdbService.sectionTopMovie
+            ? DoubanService.sectionTop
+            : section == TmdbService.sectionHotTv
+                ? DoubanService.sectionTv
+                : DoubanService.sectionHot,
+      );
+    }
+    // R57：右上角「全部」分类下拉已移除，TMDB 固定全部。
+    return _tmdb.fetch(section, category: 'all');
+  }
+
+  /// R66：双 pill 直接切换（对标视频 f001–f020）：点按即走既有
+  /// 全链——状态（switchContext）→ 缓存秒显（restoreFromCache，
+  /// 键已按源分开）→ 网络刷新（_loadAll）→ hero/栏目重渲染，
+  /// 不弹菜单、不重启。已是当前源时不做任何事（不重载、不写盘、
+  /// 不记日志）。日志只记源名与条数，不记 key/URL/敏感值。
+  void _switchSource(String? value) {
+    if (value == null || value == _model.source) return;
+    final from = _model.source;
+    AppLogger.instance.info(
+      '[stage=home-source-switch] tap from=$from to=$value',
+      screen: '首页',
+      operation: 'home-source-switch',
+    );
+    // R66：选中态持久化（AppSettings.homeSource；main() 启动期
+    // 已预读，冷启动恢复上次选择）。
+    unawaited(AppSettings.instance.setHomeSource(value));
+    setState(() {
+      _heroIndex = 0;
+      _model.switchContext(newSource: value);
+      _model.restoreFromCache(_sections);
+    });
+    AppLogger.instance.info(
+      '[stage=home-source-switch] cache-restored source=$value '
+      'hero=${_model.section(_sections[0]).length} '
+      'sections=${_sections.map((s) => _model.section(s).length).join('/')}',
+      screen: '首页',
+      operation: 'home-source-switch',
+    );
+    unawaited(_loadAll().then((_) {
+      if (!mounted) return;
+      AppLogger.instance.info(
+        '[stage=home-source-switch] loaded source=$value '
+        'sections=${_sections.map((s) => _model.section(s).length).join('/')} '
+        'hasError=${_model.error != null}',
+        screen: '首页',
+        operation: 'home-source-switch',
+      );
+    }));
+  }
+
+  /// R53：封面点击（hero 大图 + 各栏目海报卡共用）——带片名 push
+  /// 搜索页并自动搜（SearchPage.initialKeyword），搜索结果点按进
+  /// 详情，与底栏搜索按钮 / 详情页搜索图标同一写法。首页条目来自
+  /// 豆瓣/TMDB，只有片名/海报、没有猫源 siteKey+id，不能直达详情，
+  /// 故按片名全源搜索是真目标。无片名（数据缺失）诚实不跳：
+  /// 不崩、不拿空词假搜。
+  void _onCoverTap(VideoItem item) {
+    final title = item.title.trim();
+    if (title.isEmpty) return;
+    Navigator.of(context).push(MaterialPageRoute<void>(
+      builder: (searchCtx) => SearchPage(
+        store: widget.store,
+        initialKeyword: title,
+        onTapItem: (VideoItem result) {
+          Navigator.of(searchCtx).push(MaterialPageRoute<void>(
+            builder: (_) =>
+                VideoDetailPage(store: widget.store, target: result),
+          ));
+        },
+      ),
+    ));
+  }
+
+  @override
+  void dispose() {
+    _tmdb.dispose();
+    _douban.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    // R41：同时监听 Store——旧版只监听 _model，首页状态全靠
+    // MainShell 重建父级兜底；父级一旦不重建就读不到新值。直接
+    // 监听 Store 后切源成功即刷新，不依赖兜底。
+    // R66：双 pill 选中态经 AppSettings 持久化，setHomeSource
+    // 的 notifyListeners 同样经此 AnimatedBuilder 触发重建。
+    // R46：再并入 AppSettings——设置页改首页轮播/自动滚动后回首页
+    // 即时生效（AnimatedBuilder 随任一 listenable 通知重建）。
+    return AnimatedBuilder(
+      animation: Listenable.merge(
+          [_model, widget.store, AppSettings.instance, LiveRegistry.instance]),
+      builder: (context, _) {
+        // R57：当前源是 HTML 网页时媒体页整页显示网页
+        //（工具条/桥/嗅探见 html_home_page.dart），豆瓣/TMDB
+        // 首页不渲染；切回普通源后 Store 清空 HTML 态，
+        // 本页自动恢复普通首页。key 带条目 id+address，
+        // HTML 源之间切换时重建 WebView 加载新网页。
+        final htmlEntry = widget.store.activeHtmlEntry;
+        if (htmlEntry != null &&
+            htmlEntry.id == widget.store.activeSourceId) {
+          return HtmlHomePage(
+            key: ValueKey<String>(
+                'html-${htmlEntry.id}-${htmlEntry.address}'),
+            entry: htmlEntry,
+            store: widget.store,
+          );
+        }
+        // R33：main_shell 在外层包了 SafeArea(top)，会把页面顶出状态栏高度；
+        // 全幅 hero 要求海报顶到屏幕上缘，故把 body 上移被 SafeArea 吃掉的那部分。
+        // 用 view padding − 环境 padding 自适应：若外层去掉 SafeArea，位移自动归零。
+        final viewPad = MediaQueryData.fromView(View.of(context)).padding.top;
+        final ambientPad = MediaQuery.of(context).padding.top;
+        final double shift = (viewPad - ambientPad).clamp(0.0, viewPad).toDouble();
+        // R87：状态栏图标——压在 hero 海报上（或深色模式）用白色，
+        // 浅色且无 hero（轮播关/无数据）时改深色图标才可读。
+        final overHero = AppSettings.instance.homeCarousel &&
+            _model.hasLoaded &&
+            _model.section(_sections[0]).isNotEmpty;
+        return Scaffold(
+          // R87：整页底随主题（深色纯黑与旧版一致，浅色 F7F7FA）。
+          backgroundColor: context.pageBg,
+          body: AnnotatedRegion<SystemUiOverlayStyle>(
+            value: (context.isDark || overHero)
+                ? SystemUiOverlayStyle.light
+                : SystemUiOverlayStyle.dark,
+            child: Transform.translate(
+              offset: Offset(0, -shift),
+              child: RefreshIndicator(
+                onRefresh: () async => _loadAll(),
+                child: _model.hasLoaded ? _content(viewPad) : _skeleton(),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _content(double statusBarHeight) {
+    final hero = _model.section(_sections[0]);
+    final heroItems = hero.take(6).toList();
+    final heroIndex =
+        heroItems.isEmpty ? 0 : _heroIndex.clamp(0, heroItems.length - 1);
+    final current = heroItems.isEmpty ? null : heroItems[heroIndex];
+    // TMDB pill 规则：hero 数据来自 TmdbService 当且仅当 _model.source == 'tmdb'
+    //（siteKey 不可靠：缓存只存 id/title/pic/remarks，恢复后 siteKey 为空）。
+    final isTmdb = _model.source == 'tmdb';
+    final appSettings = AppSettings.instance;
+    return ListView(
+      padding: const EdgeInsets.only(bottom: 24),
+      children: [
+        // R46：设置 → 首页与导航 → 首页轮播海报关时不渲染海报区
+        // （hero 底部 overlay 随之不渲染），但源/平台双 pill 行
+        // 保留为单独一行，顶部留状态栏高度（本页已被
+        // build 的 Transform 上移 shift，故与轮播开时 pill 的
+        // statusBarHeight + 12 同口径）。
+        // R55：轮播开但 hero 数据为空时同样保底渲染 pill 行——
+        // 旧版整行消失，源胶囊/直播胶囊无从点按（冷启动恢复
+        // 失败时连重试入口都没有）。
+        if (!appSettings.homeCarousel || heroItems.isEmpty)
+          Padding(
+            padding: EdgeInsets.fromLTRB(16, statusBarHeight + 12, 16, 0),
+            child: _pillRow(isTmdb),
+          )
+        else
+          Stack(
+            children: [
+              HeroCarousel(
+                items: heroItems,
+                // R57 hero 审计：biecuile 参考图（ce8a147f…）hero 高
+                // 约 1.08×屏宽（414pt 屏约 447pt），旧默认 400pt 偏矮、
+                // 竖版海报被横向裁得更狠；按屏宽比例给高并钳制，
+                // 窄屏不至于过高、宽屏不无限拉长。
+                height: (MediaQuery.of(context).size.width * 1.10)
+                    .clamp(430.0, 470.0)
+                    .toDouble(),
+                resetKey: '${_model.source}.all',
+                autoScroll: appSettings.carouselAutoScroll,
+                // R53：hero 封面点击 → 带片名进搜索页自动搜。此前
+                // HeroCarousel 有 onTap 参数、卡片也接了 GestureDetector，
+                // 但这里从未传 onTap，回调恒 null，点封面毫无反应。
+                onTap: _onCoverTap,
+                onPageChanged: (i) {
+                  if (mounted && i != _heroIndex) setState(() => _heroIndex = i);
+                },
+              ),
+              // R57：顶部/底部压暗渐变（纯展示、穿透点按）。轮播自带
+              // 底部渐隐（carousel.dart stops 0.55→1.0）对亮色海报
+              // 不够：R54 截图《泥面人》白底海报上白字标题/年份与
+              // 顶部 pill 几乎读不出。顶部一层保证状态栏/pill 可读，
+              // 底部多段渐变把信息区压入黑底、与下方栏目自然衔接
+              // （对标 biecuile 参考图下缘全黑的收尾）。
+              Positioned.fill(
+                child: IgnorePointer(
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: Alignment.topCenter,
+                        end: Alignment.bottomCenter,
+                        // R88：浅色尾端淡出到 pageBg，不再拖
+                        // 纯黑尾巴进白色区（真机截图）；0.82
+                        // 处仍压暗保年份/评分白字可读，只改
+                        // 最底部过渡段。深色与 R87 逐值一致。
+                        stops: context.isDark
+                            ? const [0.0, 0.22, 0.58, 0.82, 1.0]
+                            : const [0.0, 0.22, 0.58, 0.82, 0.94, 1.0],
+                        colors: context.isDark
+                            ? const [
+                                Color(0x59000000),
+                                Colors.transparent,
+                                Colors.transparent,
+                                Color(0x99000000),
+                                Colors.black,
+                              ]
+                            : [
+                                const Color(0x2E000000),
+                                Colors.transparent,
+                                Colors.transparent,
+                                const Color(0x99000000),
+                                const Color(0x66000000),
+                                context.pageBg,
+                              ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              Positioned(
+                top: statusBarHeight + 12,
+                left: 16,
+                right: 16,
+                child: _pillRow(isTmdb),
+              ),
+              // R35：hero 底部叠加层（对标 biecuile：标题/年份 + 评分
+              // chips + dots 居中于海报底部渐隐区）；标题行是海报未加载/
+              // 失败时的兜底，海报加载成功时与海报自带标题并存于底部。
+              if (current != null)
+                Positioned(
+                  left: 16,
+                  right: 16,
+                  bottom: 18,
+                  // R53：底部标题/评分/dots 纯展示、无交互，包
+                  // IgnorePointer 让点按穿透到 hero 封面（否则标题
+                  // 文字与 chips/dots 的色块会吞掉底部中央的点击）。
+                  // 左上 pill 行有真按钮，不包，照常可点；pill 之间
+                  // 的空白不命中 Row 子项，同样穿透到封面。
+                  child: IgnorePointer(
+                    child: _heroBottomOverlay(
+                        current, heroItems.length, heroIndex),
+                  ),
+                ),
+            ],
+          ),
+        // R57：诚实空态——已加载完但所有栏目皆空（无 TMDB Key、
+        // 网络失败或接口无数据）时明说原因并给重试入口，不再只剩
+        // pill 行 + 整页黑底让人猜。豆瓣态不提 TMDB Key。
+        // R66：无 Key 的 TMDB 态单独分支——标题/说明只讲缺 Key，
+        // 不与网络失败混在一起，并给「去设置填写 TMDB Key」入口；
+        // 填 key 返回后点重新加载即用新 key（_loadAll 开头重建
+        // _tmdb，见该方法注释）。
+        if (_sections.every((s) => _model.section(s).isEmpty))
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 48, 16, 0),
+            child: Column(
+              children: [
+                Icon(Icons.movie_rounded, color: context.text3, size: 40),
+                const SizedBox(height: 12),
+                Text(
+                  isTmdb && !TmdbConfig.instance.hasApiKey
+                      ? '未填写 TMDB API Key'
+                      : '暂无首页数据',
+                  style: TextStyle(
+                      color: context.text1,
+                      fontSize: 17,
+                      fontWeight: FontWeight.bold),
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  isTmdb && !TmdbConfig.instance.hasApiKey
+                      ? 'TMDB 首页需要 API Key，请在设置中填写后重新加载'
+                      : isTmdb
+                          ? '请检查网络，或确认已在设置中填写 TMDB API Key'
+                          : '请检查网络后重试',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: context.text2, fontSize: 14),
+                ),
+                const SizedBox(height: 14),
+                if (isTmdb && !TmdbConfig.instance.hasApiKey)
+                  TextButton(
+                    onPressed: () => Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => const TmdbSettingsPage(),
+                      ),
+                    ),
+                    child: const Text('去设置填写 TMDB Key'),
+                  ),
+                TextButton(
+                  onPressed: () => _loadAll(),
+                  child: const Text('重新加载'),
+                ),
+              ],
+            ),
+          ),
+        for (final section in _sections) _section(section),
+      ],
+    );
+  }
+
+  /// R69：hero 左上双胶囊拆开——左胶囊是当前源、右胶囊是当前
+  /// 首页平台，两个功能、两个入口、两个底弹（R68 的错误：两枚
+  /// 都接同一个「切换平台」底弹；见包内 R69-修改说明.md）：
+  /// - 左胶囊：Store.activeSourceName（换源链 SourceSwapper 与
+  ///   main() 的 _wireActiveSourceName 同步，setActiveSourceName
+  ///   会 notifyListeners，本页 AnimatedBuilder 监听 Store，
+  ///   换源成功即刷新为新源名）；无源时沿用既有默认「豆儿」。
+  ///   点按开既有「切换资源」底弹（showSourceSwitchSheet，
+  ///   与资源 Tab 同一条 SourceSwapper 链，不另造）。
+  /// - 右胶囊：当前首页数据源标签——TMDB / 豆瓣|首页
+  ///   （AppSettings.homeSource 只认 'tmdb'/'douban'，见
+  ///   app_settings.dart 的 _normalizeHomeSource；视频里的
+  ///   「我的|网盘」在 CatFlix 没有首页后端，不画假标签）。
+  ///   点按开 R67 恢复的「切换平台」底弹（_showPlatformSheet），
+  ///   选行走既有 _switchSource。
+  /// - 两枚胶囊同一样式：半透明黑底白字（对标视频 f001/f006/
+  ///   f007：两枚都是半透明，无一枚是实心浅灰；R66/R67 的
+  ///   0xFF9A9AA0 实底选中态与帧不符，本轮去掉，不再分选中/
+  ///   未选中底色）。
+  /// （有直播时）再跟直播 pill。R57 已移除右上角「全部」分类
+  /// 下拉，行内左对齐收紧。R46 抽出共用：轮播开时叠在海报左上，
+  /// 轮播关时单独成行保留。
+  Widget _pillRow(bool isTmdb) {
+    final sourceName = widget.store.activeSourceName;
+    final leftLabel = sourceName.isNotEmpty ? sourceName : '豆儿';
+    final midLabel = isTmdb ? 'TMDB' : '豆瓣|首页';
+    final showLive = LiveRegistry.instance.showLivePill;
+    // R84：撤销 R82 居中（用户：两按钮中间空隙太大），改回
+    // 挨着排——左源胶囊 + 间距 8 + TMDB 紧随其后（对标
+    // biecuile 截图），直播贴右缘。左胶囊设最大宽度上限：
+    // 414pt（行宽 382）上限 180，名字长时 TMDB 随之右移
+    // 但左上限保证直播完整不被顶出屏；375pt（行宽 343）
+    // 上限由剩余宽度算出（TMDB+直播时约 147）。三枚胶囊
+    // 宽度用与渲染同字号/字重/textScaler 的 TextPainter
+    // 实测后算术定位，不靠 Row 挤压猜位置。
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final rowWidth = constraints.maxWidth;
+        final scaler = MediaQuery.textScalerOf(context);
+        const gap = 8.0;
+        // 胶囊固有宽 = 边框 2 + 左右 padding 24 + 图标 + 间距 8
+        // + 文字宽（见 _homeSourcePill）；+1 防亚像素提前省略。
+        final leftNatural = 2 + 24 + 24 + 8 +
+            _measurePillText(leftLabel, 16, scaler) + 1;
+        final midWidth = 2 + 24 + (isTmdb ? 18 : 24) + 8 +
+            _measurePillText(midLabel, 16, scaler) + 1;
+        // 直播 pill：边框 1.6 + padding 24 + 图标 18 + 间距 6
+        // + 文字宽（见 _livePill/_pill/GlassSurface）。
+        final liveWidth = showLive
+            ? 1.6 + 24 + 18 + 6 + _measurePillText('直播', 15, scaler) + 1
+            : 0.0;
+        // 左胶囊上限：固定上限 180 与「给 TMDB（+直播）留足
+        // 位置后的剩余」取小；超长省略号，TMDB 紧随其后。
+        final leftRoom = rowWidth -
+            gap -
+            midWidth -
+            (showLive ? gap + liveWidth : 0.0);
+        final leftMax = leftRoom < 180 ? leftRoom : 180.0;
+        final leftWidth =
+            (leftNatural < leftMax ? leftNatural : leftMax)
+                .clamp(0.0, rowWidth)
+                .toDouble();
+        final midLeft = leftWidth + gap;
+        return SizedBox(
+          height: 36,
+          child: Stack(
+            alignment: Alignment.center,
+            children: [
+              Positioned(
+                left: 0,
+                width: leftWidth,
+                child: _homeSourcePill(
+                  label: leftLabel,
+                  icon: _doubanPillIcon(),
+                  shrinkable: true,
+                  onTap: () => _showSourceSheet(context),
+                ),
+              ),
+              Positioned(
+                left: midLeft,
+                child: _homeSourcePill(
+                  label: midLabel,
+                  icon: isTmdb
+                      ? Icon(Icons.layers,
+                          // R88：浅色白玻璃上图标改深色。
+                          color: context.isDark
+                              ? Colors.white
+                              : context.text1,
+                          size: 18)
+                      : _doubanPillIcon(),
+                  onTap: () => _showPlatformSheet(context),
+                ),
+              ),
+              // R54：当前源含直播时才出现直播入口（无直播不画
+              // 假入口）；R55 showLivePill 含构成缓存保底。
+              // 贴右缘定位，左胶囊上限已为它留位，永不挤出。
+              if (showLive)
+                Positioned(
+                  right: 0,
+                  child: _livePill(),
+                ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  /// R82/R84：按胶囊文字实际样式（字号/粗体/全局 textScaler）
+  /// 实测文字宽，供 _pillRow 算术定位；与 Text 渲染同引擎
+  /// 同参数，误差在亚像素级（调用方另加 1pt 余量）。
+  double _measurePillText(String text, double fontSize, TextScaler scaler) {
+    final painter = TextPainter(
+      text: TextSpan(
+        text: text,
+        style: TextStyle(fontSize: fontSize, fontWeight: FontWeight.bold),
+      ),
+      textDirection: TextDirection.ltr,
+      textScaler: scaler,
+      maxLines: 1,
+    )..layout();
+    return painter.width;
+  }
+
+  /// R69：首页胶囊（左：当前源；右：首页平台，共用）：高 36pt、
+  /// 圆角 18，半透明黑底（0.38）+ 85% 白字 + 细白边，对标视频
+  /// f001/f006/f007 的两枚胶囊；两枚同一样式，不再分选中/
+  /// 未选中（R66 的实底浅灰选中态与帧不符，见 _pillRow 注释）。
+  Widget _homeSourcePill({
+    required String label,
+    required Widget icon,
+    required VoidCallback onTap,
+    bool shrinkable = false,
+  }) {
+    // R88：浅色改白色毛玻璃+深字+细黑边；R114 浅色
+    // 白罩 0.72→0.50 并传 minLightTintOpacity 同值
+    // （否则 GlassSurface 浅色下限顶回 0.72），模糊
+    // 透出来不发实，边框加深保轮廓、深字粗体保
+    // 对比。深色半透黑 0.38+白字不变。宽度口径
+    // 不变（边框 ~1.6+padding 24，_pillRow 算术按
+    // 2 估，余量内）。
+    final dark = context.isDark;
+    final labelColor =
+        dark ? Colors.white.withOpacity(0.85) : context.text1;
+    return GestureDetector(
+      onTap: onTap,
+      child: SizedBox(
+        height: 36,
+        child: GlassSurface(
+          borderRadius: const BorderRadius.all(Radius.circular(18)),
+          tintOpacity: dark ? 0.38 : 0.50,
+          tintColor: dark ? Colors.black : Colors.white,
+          sigma: 18,
+          minLightTintOpacity: 0.50,
+          borderOpacity: dark ? 0.25 : 0.16,
+          borderColor: dark ? Colors.white : Colors.black,
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          child: Align(
+            alignment: Alignment.center,
+            widthFactor: 1.0,
+            heightFactor: 1.0,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                icon,
+                const SizedBox(width: 8),
+                // R81：shrinkable 时文字单行省略号（父级 Flexible
+                // 给有界宽度）；非 shrinkable 保持固有宽度。
+                if (shrinkable)
+                  Flexible(
+                    child: Text(label,
+                        maxLines: 1,
+                        softWrap: false,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                            color: labelColor,
+                            fontSize: 16,
+                            fontWeight: FontWeight.bold)),
+                  )
+                else
+                  Text(label,
+                      style: TextStyle(
+                          color: labelColor,
+                          fontSize: 16,
+                          fontWeight: FontWeight.bold)),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// R69：胶囊内黑底圆角方块 + 白色场记板图标（沿用视频 f004
+  /// 帧内样式）：左胶囊（当前源）与右胶囊豆瓣态共用；右胶囊
+  /// TMDB 态用 layers 图标（见 _pillRow）。
+  Widget _doubanPillIcon() {
+    return Container(
+      width: 24,
+      height: 24,
+      decoration: BoxDecoration(
+        color: Colors.black.withOpacity(0.65),
+        borderRadius: BorderRadius.circular(7),
+      ),
+      child: const Icon(Icons.movie, color: Colors.white, size: 16),
+    );
+  }
+
+  /// R69：打开既有「切换资源」底弹（showSourceSwitchSheet，
+  /// 见 source_switch_sheet.dart：标题「切换资源」+ 类型筛选
+  /// 胶囊 + 源行，点行走与资源 Tab 完全相同的 SourceSwapper
+  /// 全链；成功关弹层，失败留在弹层内并弹出 [stage] 报错）。
+  /// 入口是左胶囊（当前源）。换源成功后 Store.setActiveSource /
+  /// setActiveSourceName 发通知，本页 AnimatedBuilder 监听
+  /// Store，左胶囊文字与 hero/栏目同步刷新为新源，不需手动
+  /// setState。stage 日志见下。
+  void _showSourceSheet(BuildContext context) {
+    AppLogger.instance.info(
+      '[stage=home-source-sheet] open source=${widget.store.activeSourceName}',
+      screen: '首页',
+      operation: 'home-source-sheet',
+    );
+    unawaited(showSourceSwitchSheet(context, widget.store));
+  }
+
+  /// R67：打开「切换平台」底弹（见文件末 [_PlatformSheet]，对标
+  /// biecuile 视频：点右胶囊（首页平台）开弹，弹内点行才切换；
+  /// 左胶囊（当前源）开「切换资源」，见 [_showSourceSheet]——
+  /// R68 两枚都接本弹是错的，见包内 R69-修改说明.md）。弹层壳与
+  /// 既有「切换资源」同款（0.72 屏高毛玻璃、顶部圆角 20），hero
+  /// 仍露在弹层上方。首页源行点按走既有 [_switchSource]；站点行
+  /// 点按按形态路由（R76，见 onSelectSite：直播站进直播页、
+  /// 配置站开 ConfigPage、普通/音乐站进该站作用域搜索）。
+  /// R72：底弹里常驻「配置中心」行点按开 ConfigPage
+  /// （源自带配置页），不进空搜索页。
+  void _showPlatformSheet(BuildContext context) {
+    final homeSource = _model.source;
+    AppLogger.instance.info(
+      '[stage=home-platform-sheet] open source=$homeSource',
+      screen: '首页',
+      operation: 'home-platform-sheet',
+    );
+    unawaited(showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (sheetCtx) => SizedBox(
+        height: MediaQuery.of(sheetCtx).size.height * 0.72,
+        child: GlassSurface(
+          borderRadius:
+              const BorderRadius.vertical(top: Radius.circular(20)),
+          // R88：浅色白罩提到 0.72（0.42 压深色遮罩发灰，
+          // 真机截图）；深色 0.42 不变。
+          tintOpacity: sheetCtx.isDark ? 0.42 : 0.72,
+          // R87：弹层玻璃罩随主题（深色黑罩与默认一致，浅色白罩）。
+          tintColor: sheetCtx.isDark ? Colors.black : Colors.white,
+          borderColor: sheetCtx.text1,
+          child: _PlatformSheet(
+            store: widget.store,
+            homeSource: homeSource,
+            onSelectHomeSource: (value) {
+              Navigator.pop(sheetCtx);
+              if (value != homeSource) _switchSource(value);
+            },
+            onOpenSourceSwitch: () {
+              Navigator.pop(sheetCtx);
+              unawaited(showSourceSwitchSheet(context, widget.store));
+            },
+            // R85：独立网页音乐资源行点按 = 关弹层打开保活
+            // 音乐页（不换猫源，换源也不停播）。
+            // R113：Apple Music 行改开原生音乐页（网页
+            // 退后台解析，选歌经原生页「打开网页」进）；
+            // 其他音乐资源行保持原行为。
+            onOpenMusicEntry: (entry) {
+              Navigator.pop(sheetCtx);
+              final appleMusic = _isAppleMusicEntryName(entry.name);
+              AppLogger.instance.info(
+                '[stage=home-platform-music-entry] name=${entry.name} '
+                'host=${Uri.tryParse(entry.address)?.host ?? '-'} '
+                'nativePage=$appleMusic',
+                screen: '首页',
+                operation: 'home-platform-sheet',
+              );
+              if (appleMusic) {
+                MusicKeepAlive.instance.openNativePage(
+                  title: entry.name.isEmpty ? 'Apple Music' : entry.name,
+                  url: entry.address,
+                  siteKey: 'music:${entry.id}',
+                  sourceId: '',
+                );
+              } else {
+                MusicResources.openEntry(entry);
+              }
+            },
+            onOpenConfig: () {
+              Navigator.pop(sheetCtx);
+              AppLogger.instance.info(
+                '[stage=home-platform-config] source=$homeSource',
+                screen: '首页',
+                operation: 'home-platform-sheet',
+              );
+              // R77：配置中心先出二维码页（源下发地址/二维码，
+              // 点卡片底单「在应用里打开」再进源自带配置页）。
+              Navigator.of(context).push(MaterialPageRoute<void>(
+                builder: (_) => const ConfigQrPage(),
+              ));
+            },
+            onSelectSite: (site) {
+              Navigator.pop(sheetCtx);
+              // R76：按站点形态路由（判定见 Site.kind，只用源
+              // 自带标记）。顺序要紧：直播/音乐站在配置判定之前
+              // ——isConfigSite 把 searchable=0 一律当配置站，
+              // 浏览型直播/音乐站若 searchable=0 会被误送配置页。
+              // 真机日志实证（R75）：豆儿源 lives=0，「直」直播与
+              // Apple Music 都是 sites[] 里的普通 JS 蜘蛛站，旧版
+              // 点站一律进通用搜索页，与点的站无关，用户原话
+              // 「没有匹配，这个都是源自带的，你还没有适配」。
+              if (site.isLiveSite) {
+                AppLogger.instance.info(
+                  '[stage=home-platform-live-site] siteKey=${site.key} '
+                  'searchable=${site.searchable} type=${site.typeText}',
+                  screen: '首页',
+                  operation: 'home-platform-sheet',
+                );
+                Navigator.of(context).push(MaterialPageRoute<void>(
+                  builder: (_) => LivePage(
+                    store: widget.store,
+                    spiderSite: site,
+                  ),
+                ));
+                return;
+              }
+              // R72：源内「配置」站（searchable=0 或名叫「配置 [设置]」/
+              // 「配置中心」，见 ConfigPage.isConfigSite）点按开 ConfigPage
+              // （源自带配置页），不进空搜索页（搜索池本就剔除它们，
+              // 进搜索必空；用户视频 our-config.mp4 的问题）。
+              // R76：音乐站豁免——searchable=0 的音乐站也要进
+              // 作用域搜索（强制入池），不被配置判定截走。
+              // R80：type=7 网页源（如豆儿 baseset webPages 的
+              // Apple Music 站）点按直达源声明的 homeUrl
+              // WebView——api 是 POST 派发前缀，进作用域搜索
+              // 搜不到网页内容。外部 https 原样，相对形态拼
+              // 源服务动态端口（activePort，不写死）。端口
+              // 未就绪时不拼假地址，落回下方既有路由。
+              // R81：打开改走保活单例（MusicKeepAlive）而非
+              // push ConfigPage 路由——旧路径 pop 即销毁
+              // WebView，播放中点返回就停播（用户原话）。
+              // 保活层常驻 MainShell，返回只隐藏、迷你条
+              // 回页、停止才销毁；同站重开复用不重载。
+              if (site.isWebpage && site.homeUrl.trim().isNotEmpty) {
+                final raw = site.homeUrl.trim();
+                final port = AppRuntime.instance.manager.activePort;
+                String? url;
+                if (raw.startsWith('http://') ||
+                    raw.startsWith('https://')) {
+                  url = raw;
+                } else if (port > 0) {
+                  var path = raw.replaceAll(r'\/', '/');
+                  if (!path.startsWith('/')) {
+                    if (path.startsWith('./')) path = path.substring(2);
+                    path = '/$path';
+                  }
+                  url = 'http://127.0.0.1:$port$path';
+                }
+                AppLogger.instance.info(
+                  '[stage=home-platform-webpage-site] siteKey=${site.key} '
+                  'kind=${site.kind.name} '
+                  'homeUrlForm=${raw.startsWith('http') ? 'absolute' : 'relative'} '
+                  'port=$port routed=${url != null}',
+                  screen: '首页',
+                  operation: 'home-platform-sheet',
+                );
+                if (url != null) {
+                  // R113：Apple Music 网页站改开原生音乐
+                  // 页（入口地址仍是源声明的 homeUrl，
+                  // 原生页「打开网页」按此打开选歌）；
+                  // 其他网页站保持直接打开网页。
+                  if (_isAppleMusicEntryName(site.fullName)) {
+                    MusicKeepAlive.instance.openNativePage(
+                      title: site.fullName,
+                      url: url,
+                      siteKey: site.key,
+                      sourceId: widget.store.activeSourceId,
+                    );
+                  } else {
+                    MusicKeepAlive.instance.open(
+                      title:
+                          site.fullName.isEmpty ? '网页' : site.fullName,
+                      url: url,
+                      siteKey: site.key,
+                      sourceId: widget.store.activeSourceId,
+                    );
+                  }
+                  return;
+                }
+              }
+              if (!site.isMusicSite && ConfigPage.isConfigSite(site)) {
+                AppLogger.instance.info(
+                  '[stage=home-platform-config-site] siteKey=${site.key}',
+                  screen: '首页',
+                  operation: 'home-platform-sheet',
+                );
+                // R77：配置站同配置中心，先出二维码页。
+                Navigator.of(context).push(MaterialPageRoute<void>(
+                  builder: (_) => const ConfigQrPage(),
+                ));
+                return;
+              }
+              // R122：普通站与音乐站先开站点首页（分类标签+
+              // 列表，miraplay 同款）；旧版 R76 起写死进作用域
+              // 搜索页，带分类的站打开只有搜索框+历史、空白
+              // 一片（2026-12-16 用户截图对比 TG搜）。站内
+              // 搜索保留在站点首页右上搜索图标，进既有作用域
+              // 搜索页行为不变；海报点按进详情同旧链。
+              AppLogger.instance.info(
+                '[stage=home-platform-site-home] siteKey=${site.key} '
+                'kind=${site.kind.name} searchable=${site.searchable} '
+                'type=${site.typeText}',
+                screen: '首页',
+                operation: 'home-platform-sheet',
+              );
+              // R123：站点首页返回（左上/右滑）回到平台表选
+              // 站点状态，不落媒体页首页——push 带结果，返回
+              // true 时重开平台表（站点清单/选中态由 Store
+              // 现值重建，不造假滚动位置）。
+              unawaited(Navigator.of(context)
+                  .push<bool>(MaterialPageRoute<bool>(
+                builder: (_) => SiteHomePage(
+                  store: widget.store,
+                  site: site,
+                  returnToPlatformSheet: true,
+                ),
+              ))
+                  .then((backToSheet) {
+                if (backToSheet == true && context.mounted) {
+                  _showPlatformSheet(context);
+                }
+              }));
+            },
+          ),
+        ),
+      ),
+    ));
+  }
+
+
+  /// 毛玻璃圆角 pill（R66 起仅直播 pill 用；双数据源 pill 见
+  /// _homeSourcePill，不走毛玻璃）：白字，细白边。
+  /// R46：原黑 0.45 实心半透明无模糊，悬于 hero 海报之上改
+  /// GlassSurface 真毛玻璃；同屏最多 3 枚，模糊面积小。
+  Widget _pill(
+      {required Widget child,
+      void Function(BuildContext ctx)? onTap,
+      Color? borderColor}) {
+    final content = GlassSurface(
+      borderRadius: const BorderRadius.all(Radius.circular(20)),
+      // R88：浅色白毛玻璃+深字（与顶部双胶囊同口径）；
+      // R114 浅色白罩 0.72→0.50 让毛玻璃透出（直播
+      // 胶囊同改），深色黑玻璃 0.32 白字不变。
+      tintOpacity: context.isDark ? 0.32 : 0.50,
+      sigma: 18,
+      minLightTintOpacity: 0.50,
+      tintColor: context.isDark ? Colors.black : Colors.white,
+      borderOpacity: borderColor?.opacity ??
+          (context.isDark ? 0.35 : 0.16),
+      borderColor: context.isDark ? Colors.white : Colors.black,
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+      child: child,
+    );
+    if (onTap == null) return content;
+    return Builder(
+      builder: (ctx) => GestureDetector(
+        onTap: () => onTap(ctx),
+        child: content,
+      ),
+    );
+  }
+
+  /// R54 直播 pill：点按进直播频道列表页（源胶囊/分组/搜索）。
+  Widget _livePill() {
+    return _pill(
+      onTap: (ctx) => Navigator.of(ctx).push(MaterialPageRoute<void>(
+        builder: (_) => LivePage(store: widget.store),
+      )),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(Icons.live_tv,
+              color: context.isDark ? Colors.white : context.text1,
+              size: 18),
+          const SizedBox(width: 6),
+          Text('直播',
+              style: TextStyle(
+                  color:
+                      context.isDark ? Colors.white : context.text1,
+                  fontSize: 15,
+                  fontWeight: FontWeight.bold)),
+        ],
+      ),
+    );
+  }
+
+  /// Hero 底部叠加层（R57 逐帧校准 biecuile TMDB 展示视频；R64 改
+  /// 用横幅 backdrop 后复核；R70 按视频1 f001/f040 重排）：
+  /// hero 图为 TMDB backdrop w780 横幅（无 backdrop 回落 poster，
+  /// 见 tmdb_service.dart），美术字即标题，不再叠文字标题。底部居中：
+  /// 第一行只有年份（如「2026」）；第二行是评分行（见 _scoresRow）：
+  /// [TMDB pill] vote_average，豆瓣分存在时同一行再并排 [粉 ✓]
+  /// 豆瓣分（f001 沙丘3：5.4 / 7.7；复联5：8.3 / 7.3）→ dots。
+  /// 诚实规则：TMDB 分用 vote_average；豆瓣分只有豆瓣态/豆瓣
+  /// feed 给出（remarks 为数字）时才画——TMDB 态 remarks 为
+  /// 'movie'/'tv'（非数字），第二分恒不画，不编造、不画占位；
+  /// 两分俱无时评分行整行不渲染、不留间距。
+  Widget _heroBottomOverlay(VideoItem item, int dotCount, int dotIndex) {
+    final doubanRate = double.tryParse(item.remarks.trim());
+    final tmdbScore = item.tmdbScore;
+    const textShadow = <Shadow>[
+      Shadow(color: Color(0x99000000), blurRadius: 10, offset: Offset(0, 1)),
+    ];
+    final hasScores = tmdbScore != null || doubanRate != null;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        AnimatedSwitcher(
+          duration: const Duration(milliseconds: 250),
+          child: Column(
+            key: ValueKey<String>('hero-${item.id}-${item.title}'),
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (item.year.isNotEmpty)
+                Text(item.year,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 17,
+                        fontWeight: FontWeight.w600,
+                        letterSpacing: 0.5,
+                        shadows: textShadow)),
+              if (hasScores) ...[
+                if (item.year.isNotEmpty) const SizedBox(height: 7),
+                _scoresRow(tmdbScore, doubanRate),
+              ],
+            ],
+          ),
+        ),
+        if (dotCount > 1) ...[
+          const SizedBox(height: 12),
+          _dots(dotCount, dotIndex),
+        ],
+      ],
+    );
+  }
+
+  /// 评分行（R70，对标视频1 f001）：居中一行，只渲染真实存在
+  /// 的分数。TMDB 分：青绿渐变「TMDB」pill + 值（vote_average）；
+  /// 豆瓣分：粉色渐变 ✓ 圆 + 值（remarks 数字，豆瓣态/豆瓣 feed
+  /// 给出时才有）。两分俱在时同一行并排、间距 18pt；只其一时
+  /// 只画其一；俱无时调用方不渲染本行（本函数亦返回空盒）。
+  /// R35：改为裸 Row（无外层 Padding），只供 _heroBottomOverlay 叠于
+  /// 海报底部；无任何分数时返回 SizedBox，上层不留间距。
+  Widget _scoresRow(double? tmdbScore, double? doubanRate) {
+    if (tmdbScore == null && doubanRate == null) return const SizedBox();
+    const textShadow = <Shadow>[
+      Shadow(color: Color(0x99000000), blurRadius: 10, offset: Offset(0, 1)),
+    ];
+    return Row(
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [
+        if (tmdbScore != null) ...[
+          // R57：对标 biecuile 参考图——TMDB 芯片为青绿渐变
+          // （旧版深灰底与海报黑底糊在一起）；分数加大到 17pt。
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+            decoration: BoxDecoration(
+              gradient: const LinearGradient(
+                colors: [Color(0xFF01B4E4), Color(0xFF90CEA1)],
+              ),
+              borderRadius: BorderRadius.circular(5),
+            ),
+            child: const Text('TMDB',
+                style: TextStyle(
+                    color: Colors.white,
+                    fontSize: 12,
+                    fontWeight: FontWeight.bold)),
+          ),
+          const SizedBox(width: 7),
+          Text(tmdbScore.toStringAsFixed(1),
+              style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 17,
+                  fontWeight: FontWeight.bold,
+                  shadows: textShadow)),
+        ],
+        if (doubanRate != null) ...[
+          if (tmdbScore != null) const SizedBox(width: 18),
+          Container(
+            width: 20,
+            height: 20,
+            decoration: const BoxDecoration(
+              gradient: LinearGradient(colors: [
+                Color(0xFFD6336C),
+                Color(0xFF9B5DE5),
+              ]),
+              shape: BoxShape.circle,
+            ),
+            child:
+                const Icon(Icons.check, color: Colors.white, size: 13),
+          ),
+          const SizedBox(width: 6),
+          Text(doubanRate.toStringAsFixed(1),
+              style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 16,
+                  fontWeight: FontWeight.w600,
+                  shadows: textShadow)),
+        ],
+      ],
+    );
+  }
+
+  /// 轮播 dots：当前页为白色拉长胶囊，其余灰圆点（对标截图）。
+  /// R35：改为裸 Row（无外层 Padding），只供 _heroBottomOverlay 叠于海报底部。
+  Widget _dots(int count, int current) {
+    return Row(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          for (var i = 0; i < count && i < 8; i++)
+            // R57：对标 biecuile 参考图——当前页胶囊更长（约 20pt）、
+            // 点距更疏，未选中为淡白而非中灰。
+            Container(
+              margin: const EdgeInsets.symmetric(horizontal: 4),
+              width: i == current ? 20 : 6,
+              height: 6,
+              decoration: BoxDecoration(
+                color: i == current
+                    ? Colors.white
+                    : Colors.white.withOpacity(0.35),
+                borderRadius: BorderRadius.circular(3),
+              ),
+            ),
+        ],
+      );
+  }
+
+  Widget _section(String name) {
+    final items = _model.section(name);
+    if (items.isEmpty) return const SizedBox();
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Padding(
+          // R57：对标 biecuile 参考图栏目标题（约 24-28pt 粗体，
+          // 旧版 20pt 偏小）；「查看更多」无目标页仍不渲染。
+          padding: const EdgeInsets.fromLTRB(16, 22, 16, 12),
+          child: Text(
+            _sectionTitle(name),
+            style: TextStyle(
+                color: context.text1,
+                fontSize: 25,
+                fontWeight: FontWeight.bold),
+          ),
+        ),
+        SizedBox(
+          // R57：旧高 212 装不下海报 186+间距 6+标题+年份行
+          // （约 225），年份行被裁掉（R54 截图卡片下无年份）；
+          // 给足 232，年份真实显示。
+          height: 232,
+          child: ListView.builder(
+            scrollDirection: Axis.horizontal,
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            itemCount: items.length > 12 ? 12 : items.length,
+            itemBuilder: (context, i) => _poster(items[i]),
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// 栏目标题：TMDB 态加「TMDB 」前缀（对标截图「TMDB 每周趋势」）；
+  /// 豆瓣态显示实际抓取的豆瓣栏目名（R32 在豆瓣态仍显示 TMDB 栏目名是错的）。
+  /// 本页无栏目更多页，故不渲染「查看更多 >」，不留死按钮。
+  String _sectionTitle(String name) {
+    if (_model.source == 'tmdb') return 'TMDB $name';
+    if (name == TmdbService.sectionTopMovie) return DoubanService.sectionTop;
+    if (name == TmdbService.sectionHotTv) return DoubanService.sectionTv;
+    return DoubanService.sectionHot;
+  }
+
+  Widget _poster(VideoItem item) {
+    // R53：栏目海报卡（每周趋势/今日热门/热门剧集/电影榜等全部
+    // 栏目共用本卡）此前无任何手势层，点封面/标题毫无反应。
+    // 现整卡可点 → 带片名进搜索页自动搜（见 _onCoverTap）；
+    // 横滑列表的拖动手势与点按由手势竞技场区分，不冲突。
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: () => _onCoverTap(item),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 4),
+        child: SizedBox(
+          width: 124,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              SizedBox(
+                width: 124,
+                height: 186,
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(14),
+                  child: Container(
+                    color: context.surface,
+                    child: item.pic.isNotEmpty
+                        // R79：磁盘缓存封面——冷启动先显缓存图
+                        // 不等网络；headers/占位/圆角（外层
+                        // ClipRRect）/失败日志与旧版一致。
+                        ? CachedCoverImage(
+                            url: item.pic,
+                            fit: BoxFit.cover,
+                            headers: picHeadersFor(item.pic),
+                            placeholder: Center(
+                                child: Icon(Icons.movie_rounded,
+                                    color: context.text3, size: 28)),
+                            // R38 F4：失败只记 host + 错误对象（不记完整 URL，
+                            // 避免把带参地址写进日志）；可见兜底不变，仍是灰图标。
+                            errorBuilder: (_, Object e) {
+                              AppLogger.instance.error(
+                                '[douban-poster] 首页栏目卡片加载失败 host=${Uri.tryParse(item.pic)?.host ?? '?'} error=$e',
+                                screen: '首页',
+                                operation: 'poster',
+                              );
+                              return Center(
+                                  child: Icon(Icons.movie_rounded,
+                                      color: context.text3, size: 28));
+                            })
+                        : Center(
+                            child: Icon(Icons.movie_rounded,
+                                color: context.text3, size: 28)),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 6),
+              Text(item.title, maxLines: 1, overflow: TextOverflow.ellipsis,
+                  style: TextStyle(color: context.text1, fontSize: 14)),
+              // R34 §九.2：年份行——TMDB 条目有真实年份（release_date /
+              // first_air_date），显示在标题下方；豆瓣/缓存无年份时不渲染。
+              if (item.year.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(top: 2),
+                  child: Text(item.year,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(color: context.text3, fontSize: 13)),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _skeleton() {
+    return const Center(child: CircularProgressIndicator());
+  }
+}
+
+/// R67：「切换平台」底弹（点右胶囊（首页平台：TMDB / 豆瓣|首页）
+/// 开，对标 biecuile 视频
+/// ~/workspace/catflix-r64/video/biecuile-tmdb.mp4 与拼图
+/// ~/workspace/catflix-r66/biecuile-contact.jpg；实现从 R64 取回）。
+/// 左胶囊（当前源）开「切换资源」，不进本弹（R69 拆分，R68 两枚
+/// 同入口是错的，见包内 R69-修改说明.md）。
+///
+/// 帧核对：
+/// - 入口是右胶囊（首页平台：TMDB / 豆瓣|首页），点开后 hero 仍露
+///   在弹层上方，弹层黑底、上圆角、顶部拖拽把手；R66 把点按改成
+///   直接切换、删掉本弹层是错的，R67 恢复；R68 又把左胶囊也接进
+///   本弹是错的，R69 拆回（左胶囊开「切换资源」）。
+/// - 标题「切换平台」+ 右侧一排圆形图标钮 + X；行 = 平台名，
+///   当前平台右侧粉色 ✓；TMDB 行带副文案「趋势、电影与剧集推荐」；
+///   列表可滚动。点行即切换并关弹层。
+///
+/// 诚实映射（CatFlix 无对应物的不造假）：
+/// - 「自定义组件」卡片省略：CatFlix 没有组件首页功能，放上来
+///   就是死卡片。标题旁的 ◎ 图标省略：帧里功能未知，见
+///   source_switch_sheet.dart 头注释同一口径（不放死按钮）；
+///   ⇄ 在 R70 起用作进「切换资源」的圆钮（与既有列表图标同一
+///   入口，只换图标、避免与九宫格切换的列表图标重样）。
+/// - 「配置中心」行（R72）：常驻功能行，点按开 ConfigPage——当前源
+///   自带的配置页（豆儿源截图实证：登录/设置/同步/备份 Tab + 网盘
+///   Tab + 扫码二维码 + 复制/入库，源服务端自己的网页）。App 不画
+///   任何配置项，只负责打开它。R70 把它省略是错的（用户原话：配置页
+///   是源的配置页，不是我们自己软件的）。
+/// - 「我的网盘」行省略：CatFlix 没有网盘浏览/播放后端。
+/// - 「日期:20261208」行省略：biecuile 内含义不明的日期行，
+///   CatFlix 无对应物，不画假行。
+/// - 平台行 = 首页数据源（TMDB / 豆瓣|首页）+ 当前订阅内站点
+///   （Store.sites，真清单）。站点名按 biecuile 样式带
+///   「X」分类角标（如「盘」玩偶）+ 右侧 PY/JS 类型角标。
+/// - ✓ 只打在当前首页数据源行：CatFlix 没有「当前激活站点」
+///   这一状态（站点只是搜索池，见 Store.sites），不在站点行
+///   伪造激活态。点 TMDB/豆瓣行走既有 _switchSource 全链。
+/// - 站点行点按按形态路由（R76，判定见 Site.kind）：直播站
+///   进直播页拉频道（蜘蛛 home/category），普通/音乐站进
+///   该站作用域搜索（SearchPage.initialSiteKey，左栏预选
+///   该站、该站强制入池），不再落到与点的站无关的通用
+///   搜索页（R75 真机视频/日志实证的旧行为）。
+/// - 例外（R72）：配置站不进搜索页——ConfigPage.isConfigSite
+///   命中的站点行点按开 ConfigPage（源自带配置页）；直播/
+///   音乐判定在配置判定之前，searchable=0 的浏览型直播/
+///   音乐站不被误送配置页。
+/// - 无站点时行内明示原因（HTML 源：无站点清单；其余：未部署），
+///   不留白、不编造站点。
+/// R70：列表/九宫格切换（视频1 f040：标题栏 ▦ 图标粉底激活态，
+/// 弹内 TMDB 分组卡 + 两列站点卡片）。九宫格卡片 = 当前源真实
+/// 站点（Store.sites，源内顺序，与列表同序），只画真实存在的站：
+/// 视频里的 日期:20261208 / 我的|网盘只是源内站点名，有则以站点
+/// 卡片出现（点按进搜索，与其它站点卡同款），无则不画；「配置|中心」
+/// 这类源内配置站点名点按改开 ConfigPage（源自带配置页），不进空
+/// 搜索页（R72，见 onSelectSite 拦截）。「自定义组件」卡片与 ⇄ /
+/// ◎ 图标仍省略（无后端/功能未知）。豆瓣|首页格点按切豆瓣首页源
+/// （TMDB 分组头点按切 TMDB），其余格点按进搜索。常驻「配置中心」
+/// 行在列表与九宫格顶部都有（R72）。排布偏好 SharedPreferences 持久化
+/// （键 r70_platform_sheet_grid，默认列表）。
+class _PlatformSheet extends StatefulWidget {
+  const _PlatformSheet({
+    required this.store,
+    required this.homeSource,
+    required this.onSelectHomeSource,
+    required this.onOpenSourceSwitch,
+    required this.onOpenConfig,
+    required this.onSelectSite,
+    required this.onOpenMusicEntry,
+  });
+
+  final Store store;
+
+  /// 当前首页数据源（'tmdb' / 'douban'），✓ 的唯一依据。
+  final String homeSource;
+  final void Function(String value) onSelectHomeSource;
+
+  /// 标题栏列表图标：进订阅级「切换资源」弹层（既有实现）。
+  final VoidCallback onOpenSourceSwitch;
+
+  /// R72：常驻「配置中心」行：开 ConfigPage（当前源自带的配置页，
+  /// 不是 App 自己设计的配置中心）。
+  final VoidCallback onOpenConfig;
+
+  /// 站点行点按：按形态路由（R76，见 onSelectSite 实现）。
+  final void Function(Site site) onSelectSite;
+
+  /// R85：独立网页音乐资源行点按（打开保活音乐页）。
+  final void Function(SubscriptionEntry entry) onOpenMusicEntry;
+
+  @override
+  State<_PlatformSheet> createState() => _PlatformSheetState();
+}
+
+class _PlatformSheetState extends State<_PlatformSheet> {
+  String _nameQuery = '';
+  bool _searchOpen = false;
+  final TextEditingController _searchController = TextEditingController();
+
+  /// R70：列表/九宫格排布偏好（SharedPreferences 持久化，
+  /// 默认列表 = R69 既有形态；切九宫格后下次打开仍是九宫格）。
+  static const String _kGridLayoutKey = 'r70_platform_sheet_grid';
+  bool _grid = false;
+
+  /// R85：已登记的独立网页音乐资源（持久化读入，自动登记
+  /// 后经 revision 刷新）。
+  List<SubscriptionEntry> _musicEntries = const <SubscriptionEntry>[];
+
+  @override
+  void initState() {
+    super.initState();
+    MusicResources.revision.addListener(_onMusicResourcesChanged);
+    // R85：打开平台表即扫当前源站点自动登记音乐资源
+    // （登记完 revision 通知本表刷新出音乐行）。
+    unawaited(MusicResources.registerFromSites(widget.store.sites)
+        .then((_) => _loadMusicEntries()));
+    unawaited(_loadMusicEntries());
+    SharedPreferences.getInstance().then((prefs) {
+      if (!mounted) return;
+      final saved = prefs.getBool(_kGridLayoutKey);
+      if (saved != null && saved != _grid) {
+        setState(() => _grid = saved);
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    MusicResources.revision.removeListener(_onMusicResourcesChanged);
+    _searchController.dispose();
+    super.dispose();
+  }
+
+  void _onMusicResourcesChanged() {
+    unawaited(_loadMusicEntries());
+  }
+
+  Future<void> _loadMusicEntries() async {
+    final entries = await MusicResources.loadEntries();
+    if (!mounted) return;
+    setState(() => _musicEntries = entries);
+  }
+
+  /// R85：名称筛选后的音乐资源（搜「音乐」也能找到）。
+  List<SubscriptionEntry> get _visibleMusicEntries {
+    final q = _nameQuery.toLowerCase();
+    if (q.isEmpty) return _musicEntries;
+    return _musicEntries
+        .where((e) =>
+            e.name.toLowerCase().contains(q) || '音乐'.contains(q))
+        .toList();
+  }
+
+  /// R70：切换排布并持久化（stage 日志记切换结果，不记站点名）。
+  Future<void> _toggleLayout() async {
+    final next = !_grid;
+    setState(() => _grid = next);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_kGridLayoutKey, next);
+    AppLogger.instance.info(
+      '[stage=home-platform-layout] grid=$next',
+      screen: '首页',
+      operation: 'home-platform-sheet',
+    );
+  }
+
+  /// R81：可直达的网页站（type=7 且源下发了 homeUrl，如
+  /// Apple Music / Audio Book）：平台表里置顶到站点区最前
+  /// 并带「网页」标识，用户一眼找到（用户原话：TMDB 胶囊
+  /// 二级菜单里适配源里面的 Apple Music）。homeUrl 缺失的
+  /// type=7 无直达入口，不置顶不冒充，仍走既有路由。
+  static bool _isWebpageEntry(Site site) =>
+      site.isWebpage && site.homeUrl.trim().isNotEmpty;
+
+  List<Site> get _visibleSites {
+    final sites = widget.store.sites;
+    final q = _nameQuery.toLowerCase();
+    final filtered = q.isEmpty
+        ? sites
+        : sites
+            .where((s) =>
+                s.name.toLowerCase().contains(q) ||
+                s.displayName.toLowerCase().contains(q) ||
+                // 搜「网页」也能找到网页站（标识即入口名）。
+                (_isWebpageEntry(s) && '网页'.contains(q)))
+            .toList();
+    // R85：已登记为独立音乐资源的外部网页站不再以源内站
+    // 形态重复显示（同一 URL 只出音乐资源行）；本地
+    // homeUrl 站未登记，仍按源内站显示。
+    final musicKeys =
+        _musicEntries.map((e) => MusicResources.urlKey(e.address)).toSet();
+    final deduped = filtered
+        .where((s) =>
+            !(_isWebpageEntry(s) &&
+                musicKeys.contains(MusicResources.urlKey(s.homeUrl))))
+        .toList();
+    // R81：网页站稳定置顶（组内保持源内顺序，其余站点
+    // 相对顺序不变）；列表与九宫格共用本清单，两处一致。
+    return <Site>[
+      ...deduped.where(_isWebpageEntry),
+      ...deduped.where((s) => !_isWebpageEntry(s)),
+    ];
+  }
+
+  /// R72：常驻「配置中心」行是否显示：与站点同受名称筛选（搜
+  /// 「配置」才出现；无查询时常驻）。
+  bool get _showConfigRow =>
+      _nameQuery.isEmpty || '配置中心'.contains(_nameQuery);
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        // 拖拽把手（对标帧弹层顶部）。
+        Center(
+          child: Container(
+            margin: const EdgeInsets.only(top: 10, bottom: 6),
+            width: 40,
+            height: 4,
+            decoration: BoxDecoration(
+              color: context.text3,
+              borderRadius: BorderRadius.circular(2),
+            ),
+          ),
+        ),
+        _buildHeader(),
+        if (_searchOpen) _buildSearchField(),
+        Expanded(child: _grid ? _buildGrid() : _buildList()),
+      ],
+    );
+  }
+
+  /// 标题行：大标题「切换平台」+ 切换圆钮（进切换资源，⇄ 图标，
+  /// 对标视频 f040 标题栏首枚图标）+
+  /// R70 九宫格切换圆钮（九宫格态粉底白字，对标视频 f040 的 ▦
+  /// 激活态；列表态与其它圆钮同款）+ 搜索圆钮（按名称筛站点）
+  /// + X 圆钮（对标帧；◎ 省略，原因见本文件头注释）。
+  Widget _buildHeader() {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(20, 8, 16, 4),
+      child: Row(
+        children: [
+          const Text('切换平台',
+              style: TextStyle(fontSize: 24, fontWeight: FontWeight.bold)),
+          const Spacer(),
+          _headerCircleButton(
+            icon: Icons.swap_horiz,
+            iconColor: AppTheme.pink,
+            tooltip: '切换资源',
+            onTap: widget.onOpenSourceSwitch,
+          ),
+          const SizedBox(width: 10),
+          _headerCircleButton(
+            icon: _grid ? Icons.grid_view : Icons.format_list_bulleted,
+            iconColor: _grid ? Colors.white : AppTheme.pink,
+            active: _grid,
+            tooltip: '列表/九宫格切换',
+            onTap: _toggleLayout,
+          ),
+          const SizedBox(width: 10),
+          _headerCircleButton(
+            icon: Icons.search,
+            iconColor: AppTheme.pink,
+            tooltip: '按名称筛选站点',
+            onTap: () {
+              setState(() {
+                _searchOpen = !_searchOpen;
+                if (!_searchOpen) {
+                  _nameQuery = '';
+                  _searchController.clear();
+                }
+              });
+            },
+          ),
+          const SizedBox(width: 10),
+          _headerCircleButton(
+            icon: Icons.close,
+            iconColor: context.text1,
+            tooltip: '关闭',
+            onTap: () => Navigator.pop(context),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _headerCircleButton({
+    required IconData icon,
+    required Color iconColor,
+    required String tooltip,
+    required VoidCallback onTap,
+    bool active = false,
+  }) {
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        width: 36,
+        height: 36,
+        decoration: BoxDecoration(
+          color: active
+              ? AppTheme.pink
+              : (context.isDark
+                  ? Colors.white.withOpacity(0.1)
+                  : context.chip),
+          shape: BoxShape.circle,
+        ),
+        child: Icon(icon, size: 20, color: iconColor),
+      ),
+    );
+  }
+
+  /// R70 九宫格（对标视频1 f040）：外层一块圆角深色面板；
+  /// 顶部 TMDB 分组头（副文案「趋势、电影与剧集推荐」，当前
+  /// 首页源是 TMDB 时右侧粉色 ✓，点按切 TMDB）；下方两列
+  /// 站点卡片（源内顺序，与列表同序；卡片只画当前源真实存在
+  /// 的站，见本文件头 R70 注释）。豆瓣|首页格点按切豆瓣首页源
+  /// （当前是豆瓣时右侧粉色 ✓）；其余格点按进搜索页（与列表
+  /// 站点行同款回调）。搜索过滤时卡片同步过滤；当前源无站点
+  /// 时与列表同一句诚实空态。
+  Widget _buildGrid() {
+    final sites = _visibleSites;
+    final allSites = widget.store.sites;
+    // 当前源没有「豆瓣|首页」站点时，首格仍给豆瓣首页源入口
+    // （它是真实的首页数据源选项，与 TMDB 分组头同类，不是
+    // 编造的站点；搜索过滤时按名匹配才出现）。
+    final hasDoubanSite =
+        sites.any((s) => s.displayName == '豆瓣|首页');
+    final showDoubanCell = !hasDoubanSite &&
+        (_nameQuery.isEmpty ||
+            '豆瓣|首页'.toLowerCase().contains(_nameQuery.toLowerCase()));
+    final itemCount = sites.length + (showDoubanCell ? 1 : 0);
+    return Container(
+      margin: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+      decoration: BoxDecoration(
+        color: context.surface,
+        borderRadius: BorderRadius.circular(20),
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(20),
+        // R72：无站点/筛空的空态里「配置中心」行也保留（与列表同款，
+        // 不因空态消失）；点按同样开 ConfigPage。
+        child: allSites.isEmpty
+            ? ListView(
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
+                children: [
+                  if (_showConfigRow) ...[
+                    _buildConfigRow(),
+                    const SizedBox(height: 12),
+                  ],
+                  for (final entry in _visibleMusicEntries) ...[
+                    _buildMusicRow(entry),
+                    const SizedBox(height: 12),
+                  ],
+                  _buildNoSitesRow(),
+                ],
+              )
+            : sites.isEmpty && !showDoubanCell
+                ? ListView(
+                    padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
+                    children: [
+                      if (_showConfigRow) ...[
+                        _buildConfigRow(),
+                        const SizedBox(height: 12),
+                      ],
+                      for (final entry in _visibleMusicEntries) ...[
+                        _buildMusicRow(entry),
+                        const SizedBox(height: 12),
+                      ],
+                      if (_visibleMusicEntries.isEmpty)
+                        Padding(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 16, vertical: 14),
+                          child: Text('没有符合条件的站点',
+                              style:
+                                  TextStyle(color: context.text2, fontSize: 14)),
+                        ),
+                    ],
+                  )
+                : ListView(
+                    padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
+                    children: [
+                      // R72：九宫格顶部同样常驻「配置中心」行（与列表同款）。
+                      if (_showConfigRow) ...[
+                        _buildConfigRow(),
+                        const SizedBox(height: 12),
+                      ],
+                      // R85：独立网页音乐资源行（粉色音符，
+                      // 与列表同款，保活中标识）。
+                      for (final entry in _visibleMusicEntries) ...[
+                        _buildMusicRow(entry),
+                        const SizedBox(height: 12),
+                      ],
+                      _buildGridGroupHeader(),
+                      const SizedBox(height: 12),
+                      GridView.builder(
+                        shrinkWrap: true,
+                        physics: const NeverScrollableScrollPhysics(),
+                        gridDelegate:
+                            const SliverGridDelegateWithFixedCrossAxisCount(
+                          crossAxisCount: 2,
+                          mainAxisSpacing: 10,
+                          crossAxisSpacing: 10,
+                          // 对标 f040 卡片：约 170×52pt。
+                          childAspectRatio: 3.3,
+                        ),
+                        itemCount: itemCount,
+                        itemBuilder: (_, i) {
+                          if (showDoubanCell && i == 0) {
+                            return _buildGridDoubanCell();
+                          }
+                          final site =
+                              sites[i - (showDoubanCell ? 1 : 0)];
+                          if (site.displayName == '豆瓣|首页') {
+                            // R77：真站点格显示源自带全名（保留「荐」等前缀）。
+                            return _buildGridDoubanCell(site: site);
+                          }
+                          return _buildGridSiteCell(site);
+                        },
+                      ),
+                    ],
+                  ),
+      ),
+    );
+  }
+
+  /// 九宫格 TMDB 分组头：TMDB + 副文案 + 当前源 ✓；点按切 TMDB。
+  Widget _buildGridGroupHeader() {
+    final active = widget.homeSource == 'tmdb';
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(12),
+        onTap: () => widget.onSelectHomeSource('tmdb'),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 4),
+          child: Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text('TMDB',
+                        style: TextStyle(
+                            fontSize: 16, fontWeight: FontWeight.bold),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis),
+                    const SizedBox(height: 3),
+                    Text('趋势、电影与剧集推荐',
+                        style: TextStyle(fontSize: 13, color: context.text2),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis),
+                  ],
+                ),
+              ),
+              if (active)
+                const Icon(Icons.check, size: 24, color: AppTheme.pink),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// R81：该网页站是否正是当前保活会话（同源同 siteKey）：
+  /// 平台表标识随之变「保活中」，点按回同一页不重载。
+  bool _isKeepAliveSite(Site site) {
+    final keepAlive = MusicKeepAlive.instance;
+    return keepAlive.hasSession &&
+        keepAlive.siteKey == site.key &&
+        keepAlive.sourceId == widget.store.activeSourceId;
+  }
+
+  /// R81：网页站标识小徽标（列表行/九宫格共用）：常态
+  /// 「网页」，保活中「保活中」粉底，与 JS/PY 类型角标区分。
+  Widget _webpageBadge(Site site) {
+    final active = _isKeepAliveSite(site);
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+      decoration: BoxDecoration(
+        color: active ? AppTheme.pink : context.chip,
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Text(active ? '保活中' : '网页',
+          style: TextStyle(
+              fontSize: 11,
+              fontWeight: FontWeight.bold,
+              color: active ? Colors.white : AppTheme.pink)),
+    );
+  }
+
+  /// 九宫格站点卡：深色圆角卡 + 站名（源内真实站点才有卡）。
+  /// R81：网页站卡名下加一行「网页 · 返回不中断」并随保活
+  /// 状态刷新（AnimatedBuilder 只包网页卡，普通卡不变）。
+  Widget _buildGridSiteCell(Site site) {
+    if (_isWebpageEntry(site)) {
+      return AnimatedBuilder(
+        animation: MusicKeepAlive.instance,
+        builder: (_, __) => _buildGridSiteCellContent(site),
+      );
+    }
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(12),
+        onTap: () => widget.onSelectSite(site),
+        child: Container(
+          alignment: Alignment.centerLeft,
+          padding: const EdgeInsets.symmetric(horizontal: 14),
+          decoration: BoxDecoration(
+            color: context.chip,
+            borderRadius: BorderRadius.circular(12),
+          ),
+          child: Text(
+            // R77：九宫格原用 displayName 剥掉了「盘/直」等
+            // 源自带前缀（真机帧平台表只剩核心名），改全名。
+            site.fullName,
+            style: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// R81：九宫格网页卡内容（站名原名 + 网页/保活中副行，
+  /// 供 AnimatedBuilder 随保活状态重建）。
+  Widget _buildGridSiteCellContent(Site site) {
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(12),
+        onTap: () => widget.onSelectSite(site),
+        child: Container(
+          alignment: Alignment.centerLeft,
+          padding: const EdgeInsets.symmetric(horizontal: 14),
+          decoration: BoxDecoration(
+            color: context.chip,
+            borderRadius: BorderRadius.circular(12),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                site.fullName,
+                style: const TextStyle(
+                    fontSize: 15, fontWeight: FontWeight.bold),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+              const SizedBox(height: 2),
+              Text(
+                _isKeepAliveSite(site)
+                    ? (_isAppleMusicEntryName(site.fullName)
+                        ? '保活中 · 点按打开播放页'
+                        : '保活中 · 点按回到页面')
+                    : (_isAppleMusicEntryName(site.fullName)
+                        ? '点按打开播放页'
+                        : '网页 · 返回不中断播放'),
+                style:
+                    const TextStyle(fontSize: 11, color: AppTheme.pink),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 九宫格豆瓣|首页格：点按切豆瓣首页源；当前是豆瓣时右侧粉色 ✓。
+  Widget _buildGridDoubanCell({Site? site}) {
+    final active = widget.homeSource == 'douban';
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(12),
+        onTap: () => widget.onSelectHomeSource('douban'),
+        child: Container(
+          alignment: Alignment.centerLeft,
+          padding: const EdgeInsets.symmetric(horizontal: 14),
+          decoration: BoxDecoration(
+            color: context.chip,
+            borderRadius: BorderRadius.circular(12),
+          ),
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  // R77：有真站点时显示其全名（含前缀），无站点
+                  // 时的合成入口格才用固定文案。
+                  site?.fullName ?? '豆瓣|首页',
+                  style: const TextStyle(
+                      fontSize: 15, fontWeight: FontWeight.bold),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              if (active)
+                const Icon(Icons.check, size: 20, color: AppTheme.pink),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// R72：常驻「配置中心」行（列表与九宫格共用）：设置图标 +
+  /// 「配置中心」+ 副文案「打开当前源自带的配置页」+ 右箭头；点按
+  /// 开 ConfigPage（源自带页面，网盘登录在其中完成）。深色芯片底，
+  /// 与站点行区分开。不画任何配置项。
+  Widget _buildConfigRow() {
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        onTap: widget.onOpenConfig,
+        child: Container(
+          margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+          decoration: BoxDecoration(
+            color: context.chip,
+            borderRadius: BorderRadius.circular(12),
+          ),
+          child: Row(
+            children: [
+              Container(
+                width: 34,
+                height: 34,
+                decoration: BoxDecoration(
+                  color: AppTheme.pink,
+                  borderRadius: BorderRadius.circular(9),
+                ),
+                child: const Icon(Icons.settings_rounded,
+                    color: Colors.white, size: 19),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text('配置中心',
+                        style: TextStyle(
+                            fontSize: 16, fontWeight: FontWeight.bold),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis),
+                    const SizedBox(height: 3),
+                    Text('打开当前源自带的配置页',
+                        style: TextStyle(fontSize: 13, color: context.text2),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis),
+                  ],
+                ),
+              ),
+              Icon(Icons.chevron_right, size: 22, color: context.text2),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// R85：独立网页音乐资源行（列表/九宫格共用）：粉色音符
+  /// + 名称原名 + 副行（保活中/网页音乐 · 返回后继续播放）
+  /// + 音乐/保活中徽标；点按打开保活页，不换猫源。
+  Widget _buildMusicRow(SubscriptionEntry entry) {
+    return AnimatedBuilder(
+      animation: MusicKeepAlive.instance,
+      builder: (_, __) {
+        final active = MusicResources.isPlayingEntry(entry);
+        return Material(
+          color: Colors.transparent,
+          child: InkWell(
+            borderRadius: BorderRadius.circular(12),
+            onTap: () => widget.onOpenMusicEntry(entry),
+            child: Container(
+              margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+              padding:
+                  const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+              decoration: BoxDecoration(
+                color: context.chip,
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Row(
+                children: [
+                  Container(
+                    width: 34,
+                    height: 34,
+                    decoration: BoxDecoration(
+                      color: AppTheme.pink,
+                      borderRadius: BorderRadius.circular(9),
+                    ),
+                    child: const Icon(Icons.music_note,
+                        color: Colors.white, size: 19),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(entry.name,
+                            style: const TextStyle(
+                                fontSize: 16, fontWeight: FontWeight.bold),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis),
+                        const SizedBox(height: 3),
+                        Text(
+                          active
+                              ? (_isAppleMusicEntryName(entry.name)
+                                  ? '保活中 · 点按打开播放页'
+                                  : '保活中 · 点按回到页面')
+                              : (_isAppleMusicEntryName(entry.name)
+                                  ? '点按打开播放页 · 选歌在网页内'
+                                  : '网页音乐 · 返回后继续播放'),
+                          style: TextStyle(
+                              fontSize: 13, color: context.text2),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                    decoration: BoxDecoration(
+                      color: active ? AppTheme.pink : context.chip,
+                      borderRadius: BorderRadius.circular(8),
+                      border: active
+                          ? null
+                          : Border.all(
+                              color: AppTheme.pink.withOpacity(0.5)),
+                    ),
+                    child: Text(active ? '保活中' : '音乐',
+                        style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.bold,
+                            color: active ? Colors.white : AppTheme.pink)),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildSearchField() {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(20, 8, 20, 0),
+      child: TextField(
+        controller: _searchController,
+        autofocus: true,
+        decoration: InputDecoration(
+          hintText: '按名称筛选站点',
+          prefixIcon: const Icon(Icons.search, size: 20),
+          isDense: true,
+          filled: true,
+          fillColor: context.chip,
+          border: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(20),
+            borderSide: BorderSide.none,
+          ),
+        ),
+        onChanged: (v) => setState(() => _nameQuery = v.trim()),
+      ),
+    );
+  }
+
+  /// 内层列表卡（对标帧：标题下一块圆角深色面板装全部行，可滚动）。
+  /// R72：行 = TMDB + 豆瓣|首页 + 配置中心（常驻功能行）+ 站点行。
+  Widget _buildList() {
+    final sites = _visibleSites;
+    final allSites = widget.store.sites;
+    // 行 = TMDB + 豆瓣|首页 + 配置中心 + 音乐资源行 + 站点行
+    // （无站点/筛后无结果时各 1 行说明）。
+    final musicEntries = _visibleMusicEntries;
+    final siteRows =
+        allSites.isEmpty ? 1 : (sites.isEmpty ? 1 : sites.length);
+    final configOffset = _showConfigRow ? 1 : 0;
+    final rowCount = 2 + configOffset + musicEntries.length + siteRows;
+    return Container(
+      margin: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+      decoration: BoxDecoration(
+        color: context.surface,
+        borderRadius: BorderRadius.circular(20),
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(20),
+        child: ListView.separated(
+          padding: const EdgeInsets.symmetric(vertical: 4),
+          itemCount: rowCount,
+          separatorBuilder: (_, __) => Divider(
+            height: 1,
+            thickness: 1,
+            color: context.hairline,
+            indent: 16,
+            endIndent: 16,
+          ),
+          itemBuilder: (_, i) {
+            if (i == 0) return _buildHomeSourceRow('tmdb');
+            if (i == 1) return _buildHomeSourceRow('douban');
+            if (configOffset == 1 && i == 2) return _buildConfigRow();
+            final musicIndex = i - 2 - configOffset;
+            if (musicIndex >= 0 && musicIndex < musicEntries.length) {
+              return _buildMusicRow(musicEntries[musicIndex]);
+            }
+            if (allSites.isEmpty) return _buildNoSitesRow();
+            if (sites.isEmpty) {
+              return Padding(
+                padding: const EdgeInsets.symmetric(
+                    horizontal: 16, vertical: 14),
+                child: Text('没有符合条件的站点',
+                    style: TextStyle(color: context.text2, fontSize: 14)),
+              );
+            }
+            return _buildSiteRow(
+                sites[i - 2 - configOffset - musicEntries.length]);
+          },
+        ),
+      ),
+    );
+  }
+
+  /// 首页数据源行（对标帧）：TMDB 带副文案，豆瓣|首页无副文案；
+  /// 当前数据源右侧粉色 ✓；点按走 _switchSource（已是当前源
+  /// 时只关弹层，不重载）。
+  Widget _buildHomeSourceRow(String source) {
+    final isTmdb = source == 'tmdb';
+    final active = widget.homeSource == source;
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        onTap: () => widget.onSelectHomeSource(source),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+          child: Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(isTmdb ? 'TMDB' : '豆瓣|首页',
+                        style: const TextStyle(
+                            fontSize: 16, fontWeight: FontWeight.bold),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis),
+                    if (isTmdb) ...[
+                      const SizedBox(height: 3),
+                      Text('趋势、电影与剧集推荐',
+                          style: TextStyle(fontSize: 13, color: context.text2),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis),
+                    ],
+                  ],
+                ),
+              ),
+              if (active)
+                const Icon(Icons.check, size: 24, color: AppTheme.pink),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 无站点说明行（诚实空态）：HTML 源无站点清单；其余源未部署。
+  Widget _buildNoSitesRow() {
+    final isHtml = widget.store.activeHtmlEntry != null &&
+        widget.store.activeHtmlEntry!.id == widget.store.activeSourceId;
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+      child: Text(
+        isHtml
+            ? '当前源为 HTML 网页，无站点清单'
+            : '暂无站点清单：先添加源并点卡片换源，部署成功后这里会显示站点。',
+        style: TextStyle(color: context.text2, fontSize: 14),
+      ),
+    );
+  }
+
+  /// 站点行（对标帧 b021）：名含「X」分类角标（如「盘」玩偶），
+  /// 右侧 PY/JS 类型角标；无激活态，不画 ✓（见本文件头注释）。
+  /// R81：网页站行置顶（见 _visibleSites），站名下加副行
+  /// 「网页入口 · 返回后继续播放」、右侧徽标改「网页/保活中」
+  /// 并随保活状态刷新；点按直达 homeUrl 保活页。普通站不变。
+  Widget _buildSiteRow(Site site) {
+    if (_isWebpageEntry(site)) {
+      return AnimatedBuilder(
+        animation: MusicKeepAlive.instance,
+        builder: (_, __) => _buildWebpageSiteRow(site),
+      );
+    }
+    // R77：直接显示源自带全名（旧版剥前缀再拼回，源名带
+    // 空格等写法会被改样；全名原样最贴 biecuile）。
+    final name = site.fullName;
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        onTap: () => widget.onSelectSite(site),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(name,
+                    style: const TextStyle(
+                        fontSize: 16, fontWeight: FontWeight.bold),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis),
+              ),
+              Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                decoration: BoxDecoration(
+                  color: context.chip,
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Text(site.kindLabel,
+                    style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.bold,
+                        color: context.text2)),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// R81：列表网页站行（站名原名 + 副行 + 网页/保活中徽标）。
+  Widget _buildWebpageSiteRow(Site site) {
+    final active = _isKeepAliveSite(site);
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        onTap: () => widget.onSelectSite(site),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+          child: Row(
+            children: [
+              Container(
+                width: 34,
+                height: 34,
+                decoration: BoxDecoration(
+                  color: AppTheme.pink,
+                  borderRadius: BorderRadius.circular(9),
+                ),
+                child: const Icon(Icons.music_note,
+                    color: Colors.white, size: 19),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(site.fullName,
+                        style: const TextStyle(
+                            fontSize: 16, fontWeight: FontWeight.bold),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis),
+                    const SizedBox(height: 3),
+                    Text(
+                      active
+                          ? (_isAppleMusicEntryName(site.fullName)
+                              ? '保活中 · 点按打开播放页'
+                              : '保活中 · 点按回到页面')
+                          : (_isAppleMusicEntryName(site.fullName)
+                              ? '点按打开播放页 · 选歌在网页内'
+                              : '网页入口 · 返回后继续播放'),
+                      style: TextStyle(
+                          fontSize: 13, color: context.text2),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              _webpageBadge(site),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}

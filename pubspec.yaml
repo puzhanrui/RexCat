@@ -1,0 +1,94 @@
+name: rexcat
+description: RexCat —— Rex 界面猫源播放器（猫源引擎复制自 CatFlix，界面按 Rex 复刻，iOS 15.0+）。
+publish_to: "none"
+# version 语义：1.0.0 为对外版本，+1 为 build number，与 iOS CFBundleVersion=1 同步（CI 有一致性断言）。
+version: 1.0.0+1
+
+environment:
+  # R29：CI 使用 Flutter 3.44.2 / Dart 3.12（旧值 >=3.2.0 对应 Flutter 3.16.9 / Dart 3.2）。
+  sdk: ">=3.12.0 <4.0.0"
+  flutter: ">=3.44.2"
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+  # R76：文本选择工具栏中文化（复制/全选/粘贴/剪切等）。SDK 自带包，
+  # 不从 pub.dev 拉取；其 intl 精确 pin 为 0.20.2（Flutter 3.44），
+  # 与下方既有 intl: ^0.20.2 约束一致，解析无冲突。
+  flutter_localizations:
+    sdk: flutter
+
+  # MPV 播放器（Q2）：R29 升至当前稳定线。
+  # 旧版精确锁定 1.1.11/1.2.5 的原因（Flutter 3.16.9 时期）：^1.1.11 会升到 1.2.x、
+  # ^1.2.5 会升到 1.3.x 并引入 web ^1.1.0，与旧 flutter_test(web 0.3.0) 冲突（CI 实证）。
+  # 新工具链下该冲突链不存在，改用官方当前推荐组合：media_kit ^1.2.6 +
+  # media_kit_video ^2.0.1 + media_kit_libs_ios_video ^1.0.7。
+  # media_kit_video 2.0 起移除 screen_brightness / volume_controller 依赖；
+  # 本工程只用 Player / Media / VideoController / Video 核心 API，不受影响。
+  media_kit: ^1.2.6
+  media_kit_video: ^2.0.1
+  media_kit_libs_ios_video: ^1.0.7
+
+  # R41：第二个真实播放内核——AVPlayer（video_player，走 AVFoundation）。
+  # 与 media_kit（MPV）并列，供设置 → 播放选择默认内核、播放失败自动
+  # 切换。KSPlayer/MDK 不在此列：二者无官方 Flutter 插件，需手写原生
+  # 插件 + 原生 View 嵌套，是独立的大任务，见 R41 说明 §4。
+  video_player: ^2.10.0
+
+  # C01 配置页 WebView 透传（trust-all 由原生插件承担）。
+  # 旧注「4.4.0 兼容 Dart 3.2」已过时；4.13+ 要求 Dart ^3.10，正合 Dart 3.12。
+  webview_flutter: ^4.13.0
+
+  # 订阅 / 设置 / 缓存索引持久化。
+  shared_preferences: ^2.5.3
+  sqflite: ^2.4.2
+  path_provider: ^2.1.5
+
+  # R47：本地导入 ZIP 本地包解压。精确锁 4.0.7：pub.dev changelog
+  # 证实该版「Reduce SDK min version to 3.0」（2025-04-23 发布），
+  # 与 Dart 3.12 / Flutter 3.44 兼容；不跟 ^4.x 浮动到 4.6+——
+  # 4.6 起解码损坏数据默认不抛错、语义变化，且其 SDK 下限未经核实。
+  archive: 4.0.7
+  http: ^1.5.0
+  intl: ^0.20.2
+  uuid: ^4.5.2
+  crypto: ^3.0.3
+  wakelock_plus: ^1.7.0 # 1.7.0 起适配 Flutter 3.44（旧注「1.2.x 要 Dart >=3.3」的限制已反转）
+  cupertino_icons: ^1.0.8
+
+  # R29 新增：PY 源运行时（Flet serious_python）。取 4.x 最新版 4.7.2：
+  # 其 darwin 运行时线含 CPython 3.13.15（与 biecuile 内嵌 Python.framework 同版本），
+  # 进程内 dart_bridge 传输自 3.0.0 起即为该线默认（与包内 main.py 的宿主契约一致）。
+  # serious_python_darwin 是 endorsed 实现包，随 serious_python 自动引入，不要单独声明。
+  # 不升 5.x/6.x：无收益，且 6.0 起 darwin 最低 iOS 抬到 15.0。
+  serious_python: 4.7.2
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true
+  # R29 编译修复：本工程 pbxproj 为手工构造（R28 手加 NodeMobile.framework），
+  # 缺 Flutter 3.44 SPM 自动注入所需的标准 PBXFrameworksBuildPhase 关联，
+  # `flutter build ios --config-only` 会因 "Unable to find PBXFrameworksBuildPhase"
+  # 失败；且 serious_python_darwin 走 SPM 路线注入失败会两头落空。
+  # 按 Flutter 3.44 官方文档关闭 SPM，令所有插件回归 CocoaPods
+  # （与 SERIOUS_PYTHON_DARWIN_SPM=0 及仓库内 Podfile 一致）。
+  config:
+    enable-swift-package-manager: false
+  assets:
+    # 引擎层（真抄）：cat_host.js 逐字节一致，CI 加 shasum -a 256 断言。
+    - assets/engine/cat_host.js
+    - assets/engine/engine-boot.js
+    # v64-R7 Worker 兼容垫片（sql.js 内存 stub；--require 落地用）。
+    - assets/engine/cat-compat.js
+    # Python 宿主（真抄）：R29 起不再逐个声明为 Flutter assets——
+    # 改由 serious_python 打包命令在构建期处理（CI「Package Python app」步骤，
+    # 见 assets/engine/python/requirements.txt），产物经 SERIOUS_PYTHON_APP /
+    # SERIOUS_PYTHON_SITE_PACKAGES 嵌入 app 包（4.x 已取消 app.zip 资产约定）。
+    # 文案（照 P0 中文组织）。
+    - assets/i18n/zh.json
+    - assets/i18n/en.json

@@ -1,0 +1,752 @@
+// 猫源（CatVod nodejs 源）的宿主：跑在用户自己安装的 Node.js 里，由 NodeRuntime.kt 启动。
+// 参数：控制端口、口令、临时目录。每个源在自己的 Worker 里运行（它们都往 globalThis 上挂东西，放一起会打架），
+// 源自己起一个 HTTP 服务，这里只负责启动它并把端口告诉应用。
+const http = require('http');
+const { Worker } = require('worker_threads');
+
+const [controlPort, token, tmpDir, watch] = process.argv.slice(2);
+if (tmpDir) process.env.TMPDIR = tmpDir;
+// 电脑版（子进程）：应用退出后标准输入断开，跟着退出；手机上不传这个参数
+if (watch === 'stdin') process.stdin.on('end', () => process.exit(0)).on('error', () => process.exit(0)).resume();
+process.on('uncaughtException', (e) => console.error('host uncaught', e && e.stack || e));
+process.on('unhandledRejection', (e) => console.error('host rejection', e && e.stack || e));
+
+const workerCode = `
+const { parentPort, workerData } = require('worker_threads');
+const http = require('http');
+const path = require('path');
+const fs = require('fs');
+fs.mkdirSync(process.env.NODE_PATH, { recursive: true });
+// 源用这两个全局函数向宿主要 HTTP 服务、问应用的消息端口（没有，返回 0）
+globalThis.catServerFactory = (handle) => {
+  const server = http.createServer((req, res) => handle(req, res));
+  server.on('listening', () => parentPort.postMessage({ port: server.address().port }));
+  return server;
+};
+globalThis.catDartServerPort = () => 0;
+// R117：出站请求诊断 + Telegram 域 UA 补齐。TG搜 引擎 200 返回空，
+// 需区分源没发请求/被 t.me 拦/响应形态。只记 host、路径类别、
+// 方法、状态、字节数、UA/cookie 有无，不记完整带参 URL/cookie/关键词。
+const __cfBrowserUA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 15_3_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.4 Mobile/15E148 Safari/604.1';
+function __cfPathCat(u) {
+  try {
+    const seg = new URL(u).pathname.split('/').filter(Boolean);
+    if (!seg.length) return 'root';
+    const first = seg[0].replace(/[^A-Za-z0-9_-]/g, '').slice(0, 24);
+    return first || 'other';
+  } catch (_) { return 'unparsed'; }
+}
+function __cfIsTelegram(host) {
+  return host === 't.me' || host === 'telegram.me' || host === 'telegram.dog' || host.endsWith('.telegram.org') || host === 'telegram.org';
+}
+function __cfRecord(rec) {
+  try { parentPort.postMessage({ outbound: rec }); } catch (_) {}
+}
+function __cfIsRedirect(status) {
+  return status === 301 || status === 302 || status === 303 ||
+    status === 307 || status === 308;
+}
+function __cfNextMethod(status, method) {
+  if (status === 303 && method !== 'HEAD') return 'GET';
+  if ((status === 301 || status === 302) && method === 'POST') return 'GET';
+  return method;
+}
+// R119/R121: t.me/s 307 的 Location 可能是 tg://resolve?domain=频道
+// 或 turrit://resolve?domain=频道(R120 真机日志 loc=turrit:stop-non-http,
+// turrit 是第三方 Telegram 客户端 scheme),直接跟随报 ERR_INVALID_PROTOCOL。
+// 转回 t.me/s 会再次 307 到 app scheme 形成循环,故改走备用域名
+// telegram.me/s/频道,再被跳 app scheme 时走 telegram.dog/s/频道,
+// 两次转换后停止防循环。保留 q 等查询参数,Location 没带 q 时
+// 从原请求 URL 补。其他非 http scheme 定性后诚实停止该跳。
+// 只记 scheme/host/路径类别。
+// 注意:本段在 workerCode 模板字符串内,禁止写反斜杠转义(会被模板吞掉,
+// R119 正则因此变成非法正则、所有源 /load 失败);需要时用 split 等无转义写法。
+function __cfRedirectTarget(location, base, convertedCount) {
+  let u;
+  try { u = new URL(location, base); } catch (_) { return { stop: 'unparsed' }; }
+  const scheme = u.protocol.replace(/:$/, '').toLowerCase();
+  if (scheme === 'http' || scheme === 'https') return { url: u, scheme };
+  const isResolve = (scheme === 'tg' || scheme === 'turrit') &&
+    (u.hostname === 'resolve' || u.pathname.split('/').filter(Boolean)[0] === 'resolve');
+  if (isResolve) {
+    const count = Number(convertedCount) || 0;
+    if (count >= 2) return { stop: 'tg-loop', scheme };
+    const domain = u.searchParams.get('domain') || '';
+    if (!/^[A-Za-z0-9_]{1,64}$/.test(domain)) {
+      return { stop: 'tg-no-domain', scheme };
+    }
+    let baseUrl = null;
+    try { baseUrl = new URL(base); } catch (_) {}
+    const baseHost = baseUrl ? baseUrl.hostname : '';
+    if (baseHost === 'telegram.dog') return { stop: 'tg-loop', scheme };
+    const nextHost = baseHost === 'telegram.me' ? 'telegram.dog' : 'telegram.me';
+    const next = new URL('https://' + nextHost + '/s/' + domain);
+    u.searchParams.forEach((v, k) => {
+      if (k !== 'domain') next.searchParams.set(k, v);
+    });
+    if (!next.searchParams.has('q') && baseUrl &&
+        baseUrl.searchParams.get('q')) {
+      next.searchParams.set('q', baseUrl.searchParams.get('q'));
+    }
+    return { url: next, scheme, converted: true };
+  }
+  return { stop: 'non-http', scheme };
+}
+function __cfMergeCookie(existing, setCookie) {
+  const jar = new Map();
+  const put = (pair) => {
+    const i = pair.indexOf('=');
+    if (i <= 0) return;
+    jar.set(pair.slice(0, i).trim(), pair.slice(i + 1).trim());
+  };
+  if (existing) String(existing).split(';').forEach((p) => put(p.trim()));
+  const list = Array.isArray(setCookie) ? setCookie
+    : (setCookie ? [setCookie] : []);
+  for (const sc of list) put(String(sc).split(';')[0].trim());
+  return Array.from(jar.entries()).map((e) => e[0] + '=' + e[1]).join('; ');
+}
+(function __cfInstrument() {
+  const https = require('https');
+  for (const mod of [http, https]) {
+    const origRequest = mod.request;
+    mod.request = function (...args) {
+      const started = Date.now();
+      let urlStr = '', method = 'GET', headers = {}, reqOpts = {};
+      let userCallback = null;
+      try {
+        const a0 = args[0], a1 = args[1], a2 = args[2];
+        const opts = (a0 && typeof a0 === 'object' && !(a0 instanceof URL)) ? a0
+          : (a1 && typeof a1 === 'object' && typeof a1 !== 'function') ? a1 : {};
+        reqOpts = opts;
+        if (typeof a0 === 'string' || a0 instanceof URL) urlStr = String(a0);
+        else if (opts.href) urlStr = String(opts.href);
+        else urlStr = (opts.protocol || (mod === https ? 'https:' : 'http:')) + '//' +
+          (opts.hostname || opts.host || '') + (opts.path || '/');
+        method = String(opts.method || 'GET').toUpperCase();
+        headers = opts.headers || {};
+        const host = new URL(urlStr).hostname;
+        const hasUA = Object.keys(headers).some((k) => k.toLowerCase() === 'user-agent');
+        if (!hasUA && __cfIsTelegram(host)) {
+          if (opts.headers) opts.headers['User-Agent'] = __cfBrowserUA;
+          else opts.headers = { 'User-Agent': __cfBrowserUA };
+          headers = opts.headers;
+          if (typeof a0 === 'string' || a0 instanceof URL) {
+            if (typeof a1 === 'function') args.splice(1, 0, opts);
+            else if (!a1) args.push(opts);
+          }
+        }
+        // R118: Telegram 域跳转跟随需要截获 response,回调形式先摘下
+        // 当作 response 监听统一处理;非 Telegram 域完全走原路径,
+        // 靠 302 Location 取直链的源不受影响。
+        if (__cfIsTelegram(host)) {
+          for (let i = args.length - 1; i >= 0; i--) {
+            if (typeof args[i] === 'function') {
+              userCallback = args[i];
+              args.splice(i, 1);
+              break;
+            }
+          }
+        }
+      } catch (_) {}
+      const req = origRequest.apply(this, args);
+      try {
+        const host = (() => { try { return new URL(urlStr).hostname; } catch (_) { return 'unparsed'; } })();
+        if (host !== '127.0.0.1' && host !== 'localhost') {
+          const hasUA = Object.keys(headers).some((k) => k.toLowerCase() === 'user-agent');
+          const hasCookie = Object.keys(headers).some((k) => k.toLowerCase() === 'cookie');
+          const record = (h, p, m, status, bytes, hop, err) => {
+            __cfRecord({ ts: started, host: h, pathCat: __cfPathCat(p), method: m,
+              status, bytes, hasUA, hasCookie,
+              uaAdded: !hasUA && __cfIsTelegram(host),
+              ms: Date.now() - started, via: 'http', hop,
+              ...(err ? { err } : {}) });
+          };
+          if (!__cfIsTelegram(host)) {
+            req.on('response', (res) => {
+              const len = Number(res.headers['content-length'] || -1);
+              record(host, urlStr, method, res.statusCode || 0,
+                Number.isFinite(len) ? len : -1, 0);
+            });
+            req.on('error', (e) => {
+              record(host, urlStr, method, 0, -1, 0,
+                String((e && e.code) || 'error').slice(0, 32));
+            });
+          } else {
+            // R118: t.me/s 回 307 空体,源的 http 库不跟随就拿到空列表。
+            // 宿主层跟随最多 5 跳:合并 Set-Cookie、保留 UA 等请求头、
+            // 303(及 301/302 的 POST)转 GET、相对 Location 补全;
+            // 每跳记状态/字节。请求体缓冲上限 5MB 供 307/308 重放。
+            const state = {
+              url: urlStr, method, hop: 0, done: false, tgConverted: 0,
+              headers: Object.assign({}, headers),
+              chunks: [], bodyBytes: 0, bodyOverflow: false,
+              listeners: [], current: req,
+            };
+            if (userCallback) state.listeners.push(userCallback);
+            const origOn = req.on.bind(req);
+            const origOnce = req.once.bind(req);
+            const origWrite = req.write.bind(req);
+            const origEnd = req.end.bind(req);
+            const origSetHeader = req.setHeader ? req.setHeader.bind(req) : null;
+            const deliver = (res) => {
+              if (state.done) return;
+              state.done = true;
+              const ls = state.listeners.slice();
+              state.listeners = [];
+              if (!ls.length) { try { res.resume(); } catch (_) {} return; }
+              for (const fn of ls) { try { fn(res); } catch (_) {} }
+            };
+            const fail = (e) => {
+              if (state.done) return;
+              state.done = true;
+              try { req.emit('error', e); } catch (_) {}
+            };
+            const attach = (hopReq) => {
+              state.current = hopReq;
+              hopReq.on('response', (res) => {
+                const status = res.statusCode || 0;
+                const len = Number(res.headers['content-length'] || -1);
+                let hopHost = host;
+                try { hopHost = new URL(state.url).hostname; } catch (_) {}
+                record(hopHost, state.url, state.method, status,
+                  Number.isFinite(len) ? len : -1, state.hop);
+                const location = res.headers.location;
+                if (!__cfIsRedirect(status) || !location || state.hop >= 5) {
+                  deliver(res);
+                  return;
+                }
+                const target = __cfRedirectTarget(
+                  location, state.url, state.tgConverted);
+                if (target.stop || target.converted) {
+                  __cfRecord({ ts: started, host: hopHost,
+                    pathCat: __cfPathCat(state.url), method: state.method,
+                    status, bytes: -1, hasUA, hasCookie,
+                    uaAdded: !hasUA && __cfIsTelegram(host),
+                    ms: Date.now() - started, via: 'http', hop: state.hop,
+                    locScheme: target.scheme || 'unparsed',
+                    locAction: target.converted ? 'tg-to-https'
+                      : 'stop-' + target.stop,
+                    ...(target.converted ? {
+                      locHost: target.url.hostname,
+                      locPathCat: __cfPathCat(target.url.toString()),
+                    } : {}) });
+                }
+                if (target.stop) { deliver(res); return; }
+                if (target.converted) state.tgConverted += 1;
+                const nextUrl = target.url;
+                const nextMethod = __cfNextMethod(status, state.method);
+                const nextHeaders = Object.assign({}, state.headers);
+                const cookieKey = Object.keys(nextHeaders)
+                  .find((k) => k.toLowerCase() === 'cookie');
+                const merged = __cfMergeCookie(
+                  cookieKey ? nextHeaders[cookieKey] : '',
+                  res.headers['set-cookie']);
+                if (merged) nextHeaders[cookieKey || 'Cookie'] = merged;
+                if (nextMethod === 'GET' && state.method !== 'GET') {
+                  for (const k of Object.keys(nextHeaders)) {
+                    const lk = k.toLowerCase();
+                    if (lk === 'content-length' || lk === 'content-type' ||
+                        lk === 'transfer-encoding') delete nextHeaders[k];
+                  }
+                }
+                if (nextUrl.hostname !== hopHost) {
+                  for (const k of Object.keys(nextHeaders)) {
+                    if (k.toLowerCase() === 'authorization') delete nextHeaders[k];
+                  }
+                }
+                res.resume();
+                res.on('end', () => {
+                  if (state.done) return;
+                  state.hop += 1;
+                  state.url = nextUrl.toString();
+                  state.method = nextMethod;
+                  state.headers = nextHeaders;
+                  const nextMod = nextUrl.protocol === 'https:' ? https : http;
+                  const nextOpts = {
+                    protocol: nextUrl.protocol,
+                    hostname: nextUrl.hostname,
+                    port: nextUrl.port || undefined,
+                    path: nextUrl.pathname + nextUrl.search,
+                    method: nextMethod,
+                    headers: nextHeaders,
+                  };
+                  if (reqOpts.rejectUnauthorized !== undefined) {
+                    nextOpts.rejectUnauthorized = reqOpts.rejectUnauthorized;
+                  }
+                  if (nextUrl.username) {
+                    nextOpts.auth = decodeURIComponent(nextUrl.username) + ':' +
+                      decodeURIComponent(nextUrl.password || '');
+                  }
+                  let nextReq;
+                  try { nextReq = nextMod.request(nextOpts); }
+                  catch (e) { fail(e); return; }
+                  attach(nextReq);
+                  if (nextMethod !== 'GET' && nextMethod !== 'HEAD' &&
+                      !state.bodyOverflow) {
+                    for (const c of state.chunks) {
+                      try { nextReq.write(c); } catch (_) {}
+                    }
+                  }
+                  nextReq.end();
+                });
+              });
+              hopReq.on('error', (e) => {
+                let hopHost = host;
+                try { hopHost = new URL(state.url).hostname; } catch (_) {}
+                record(hopHost, state.url, state.method, 0, -1, state.hop,
+                  String((e && e.code) || 'error').slice(0, 32));
+                if (hopReq === req) {
+                  // 首跳错误走 req 自身的 error 事件,监听者已挂在 req 上
+                  if (!state.done) state.done = true;
+                  return;
+                }
+                fail(e);
+              });
+            };
+            attach(req);
+            const capture = (chunk, encoding) => {
+              if (chunk === undefined || chunk === null) return;
+              try {
+                const buf = Buffer.isBuffer(chunk) ? chunk
+                  : Buffer.from(String(chunk),
+                      typeof encoding === 'string' ? encoding : 'utf8');
+                state.bodyBytes += buf.length;
+                if (state.bodyBytes > 5 * 1024 * 1024) {
+                  state.bodyOverflow = true;
+                  state.chunks = [];
+                } else if (!state.bodyOverflow) state.chunks.push(buf);
+              } catch (_) { state.bodyOverflow = true; }
+            };
+            req.write = function (chunk, encoding, cb) {
+              capture(chunk, encoding);
+              return origWrite(chunk, encoding, cb);
+            };
+            req.end = function (chunk, encoding, cb) {
+              if (chunk !== undefined && typeof chunk !== 'function') {
+                capture(chunk, encoding);
+              }
+              return origEnd(chunk, encoding, cb);
+            };
+            if (origSetHeader) {
+              req.setHeader = function (name, value) {
+                try { state.headers[name] = value; } catch (_) {}
+                return origSetHeader(name, value);
+              };
+            }
+            const origAbort = req.abort ? req.abort.bind(req) : null;
+            const origDestroy = req.destroy ? req.destroy.bind(req) : null;
+            if (origAbort) req.abort = function () {
+              try {
+                if (state.current && state.current !== req) state.current.abort();
+              } catch (_) {}
+              return origAbort();
+            };
+            if (origDestroy) req.destroy = function (e) {
+              try {
+                if (state.current && state.current !== req) state.current.destroy(e);
+              } catch (_) {}
+              return origDestroy(e);
+            };
+            const intercept = (origFn) => function (event, fn) {
+              if (event === 'response' && typeof fn === 'function' && !state.done) {
+                state.listeners.push(fn);
+                return req;
+              }
+              return origFn(event, fn);
+            };
+            req.on = intercept(origOn);
+            req.addListener = req.on;
+            req.once = intercept(origOnce);
+            if (req.prependListener) {
+              const origPrepend = req.prependListener.bind(req);
+              req.prependListener = intercept(origPrepend);
+            }
+          }
+        }
+      } catch (_) {}
+      return req;
+    };
+    mod.get = function (...args) {
+      const req = mod.request.apply(this, args);
+      req.end();
+      return req;
+    };
+  }
+  if (typeof globalThis.fetch === 'function') {
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async function (input, init) {
+      const started = Date.now();
+      let urlStr = '', method = 'GET', hasUA = false, hasCookie = false, uaAdded = false;
+      let hdrs = new Headers();
+      let body = init && init.body !== undefined ? init.body : undefined;
+      const redirectMode = (init && init.redirect) ||
+        (input && input.redirect) || 'follow';
+      try {
+        urlStr = typeof input === 'string' ? input : String((input && input.url) || input);
+        method = String((init && init.method) || (input && input.method) || 'GET').toUpperCase();
+        hdrs = new Headers((init && init.headers) || (input && input.headers) || {});
+        hasUA = hdrs.has('user-agent');
+        hasCookie = hdrs.has('cookie');
+        const host0 = new URL(urlStr).hostname;
+        if (!hasUA && __cfIsTelegram(host0)) {
+          hdrs.set('user-agent', __cfBrowserUA);
+          uaAdded = true;
+        }
+        if (body === undefined && input && typeof input === 'object' &&
+            input.method && String(input.method).toUpperCase() !== 'GET' &&
+            String(input.method).toUpperCase() !== 'HEAD' &&
+            typeof input.clone === 'function') {
+          try { body = await input.clone().arrayBuffer(); } catch (_) {}
+        }
+      } catch (_) {}
+      const host = (() => { try { return new URL(urlStr).hostname; } catch (_) { return 'unparsed'; } })();
+      const external = host !== '127.0.0.1' && host !== 'localhost';
+      const record = (u, m, status, bytes, hop, err) => {
+        if (!external) return;
+        let h = host;
+        try { h = new URL(u).hostname; } catch (_) {}
+        __cfRecord({ ts: started, host: h, pathCat: __cfPathCat(u), method: m,
+          status, bytes, hasUA, hasCookie, uaAdded,
+          ms: Date.now() - started, via: 'fetch', hop,
+          ...(err ? { err } : {}) });
+      };
+      // R118: 手动跟随跳转(最多 5 跳)以便合并 Set-Cookie 并逐跳记录;
+      // 源显式 redirect:'manual' 时 Telegram 域仍跟随(t.me/s 307 空体
+      // 正是 TG搜 空列表根源),非 Telegram 域尊重源的 manual 意图
+      // (靠 Location 取直链的源)。redirect:'error' 原样透传。
+      const follow = redirectMode !== 'error' &&
+        (redirectMode !== 'manual' || __cfIsTelegram(host));
+      let curUrl = urlStr, curMethod = method, curBody = body;
+      let tgConverted = 0;
+      const replayable = curBody === undefined || curBody === null ||
+        typeof curBody === 'string' || Buffer.isBuffer(curBody) ||
+        curBody instanceof ArrayBuffer || ArrayBuffer.isView(curBody) ||
+        (typeof URLSearchParams !== 'undefined' && curBody instanceof URLSearchParams);
+      try {
+        for (let hop = 0; ; hop++) {
+          const hopInit = Object.assign({}, init, {
+            signal: (init && init.signal) || (input && input.signal) || undefined,
+            method: curMethod, headers: hdrs,
+            redirect: follow ? 'manual' : redirectMode,
+          });
+          if (curMethod === 'GET' || curMethod === 'HEAD') delete hopInit.body;
+          else if (curBody !== undefined) hopInit.body = curBody;
+          const res = await origFetch.call(this, curUrl, hopInit);
+          const location = res.headers.get('location');
+          const isRedirect = __cfIsRedirect(res.status) && !!location;
+          if (!follow || !isRedirect || hop >= 5) {
+            if (external) {
+              let bytes = Number(res.headers.get('content-length') || -1);
+              if (!Number.isFinite(bytes) || bytes < 0) {
+                // R118: 无 content-length 时只量前 3MB 就停,大流/视频不被诊断拖住;
+                // 量满上限记 bytes=3145728 表示至少这么大。
+                try {
+                  const reader = res.clone().body.getReader();
+                  let total = 0;
+                  for (;;) {
+                    const part = await reader.read();
+                    if (part.done) break;
+                    total += part.value.byteLength;
+                    if (total >= 3145728) { try { reader.cancel().catch(() => {}); } catch (_) {} break; }
+                  }
+                  bytes = total;
+                } catch (_) { bytes = -1; }
+              }
+              record(curUrl, curMethod, res.status, bytes, hop);
+            }
+            return res;
+          }
+          const len = Number(res.headers.get('content-length') || -1);
+          record(curUrl, curMethod, res.status,
+            Number.isFinite(len) ? len : -1, hop);
+          const target = __cfRedirectTarget(location, curUrl, tgConverted);
+          if (target.stop || target.converted) {
+            __cfRecord({ ts: started, host, pathCat: __cfPathCat(curUrl),
+              method: curMethod, status: res.status, bytes: -1,
+              hasUA, hasCookie, uaAdded,
+              ms: Date.now() - started, via: 'fetch', hop,
+              locScheme: target.scheme || 'unparsed',
+              locAction: target.converted ? 'tg-to-https'
+                : 'stop-' + target.stop,
+              ...(target.converted ? {
+                locHost: target.url.hostname,
+                locPathCat: __cfPathCat(target.url.toString()),
+              } : {}) });
+          }
+          if (target.stop) return res;
+          if (target.converted) tgConverted += 1;
+          const nextUrl = target.url;
+          const nextMethod = __cfNextMethod(res.status, curMethod);
+          if (nextMethod !== 'GET' && nextMethod !== 'HEAD' && !replayable) {
+            return res;
+          }
+          const setCookie = typeof res.headers.getSetCookie === 'function'
+            ? res.headers.getSetCookie() : res.headers.get('set-cookie');
+          const merged = __cfMergeCookie(hdrs.get('cookie') || '', setCookie);
+          if (merged) hdrs.set('cookie', merged);
+          if (nextMethod === 'GET' && curMethod !== 'GET') {
+            hdrs.delete('content-length');
+            hdrs.delete('content-type');
+            curBody = undefined;
+          }
+          if (nextUrl.hostname !== new URL(curUrl).hostname) {
+            hdrs.delete('authorization');
+          }
+          try { if (res.body) await res.body.cancel(); } catch (_) {}
+          curUrl = nextUrl.toString();
+          curMethod = nextMethod;
+        }
+      } catch (e) {
+        record(curUrl, curMethod, 0, -1, 0,
+          String((e && e.cause && e.cause.code) || (e && e.code) || 'error').slice(0, 32));
+        throw e;
+      }
+    };
+  }
+})();
+
+try {
+  const configFile = path.join(workerData.dir, 'index.config.js');
+  const loaded = fs.existsSync(configFile) ? require(configFile) : {};
+  const source = require(path.join(workerData.dir, 'index.js'));
+  if (typeof source.start !== 'function') throw new Error('index.js 没有导出 start()，不是猫源');
+  Promise.resolve(source.start(loaded.default || loaded)).catch((e) =>
+    parentPort.postMessage({ error: String((e && e.message) || e) }));
+} catch (e) {
+  parentPort.postMessage({ error: String((e && e.message) || e) });
+}
+`;
+
+const sources = new Map();
+
+// R34 修复：探测某个本地端口的 /config 是否返回合法站点清单（video.sites 非空）。
+// 聚合源（如带 token 鉴权的猫爪系）会监听两个端口：管理口 /config 返回 401，
+// 业务口 /config 返回 {video:{sites:[...]}}。旧版 load() 取 worker 第一个上报的
+// 端口，若管理口先 listen 就会把管理口当业务口回传给 App，验活连到它拿到 401 而回滚。
+function probeSites(port, timeoutMs) {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (ok) => {
+      if (!done) {
+        done = true;
+        resolve(ok);
+      }
+    };
+    let req;
+    try {
+      req = http.get(
+        { host: '127.0.0.1', port: port, path: '/config', timeout: timeoutMs },
+        (res) => {
+          if (res.statusCode !== 200) {
+            res.resume();
+            finish(false);
+            return;
+          }
+          let body = '';
+          res.setEncoding('utf8');
+          res.on('data', (c) => {
+            body += c;
+            if (body.length > 4 * 1024 * 1024) {
+              req.destroy();
+              finish(false);
+            }
+          });
+          res.on('end', () => {
+            try {
+              const j = JSON.parse(body);
+              finish(
+                !!(j && j.video && Array.isArray(j.video.sites) && j.video.sites.length > 0)
+              );
+            } catch (_) {
+              finish(false);
+            }
+          });
+        }
+      );
+    } catch (_) {
+      finish(false);
+      return;
+    }
+    req.on('error', () => finish(false));
+    req.on('timeout', () => {
+      req.destroy();
+      finish(false);
+    });
+  });
+}
+
+// 多端口收集窗口（收齐同批上报的端口）与单端口探测超时。
+// R38 O3：收集窗口 1000 → 300ms，每次 /load 省约 0.7s。窗口按新端口
+// 续期（见下 setTimeout），300ms 只约束「相邻两次上报的间隔」；
+// 多端口源第二口上报晚于 300ms 时会漏采、回退首口，Dart 验活再按
+// 原逻辑失败回滚——需真机拿真实多端口源验证一次，见 R38 说明。
+const PORT_COLLECT_WINDOW_MS = 300;
+const PORT_PROBE_TIMEOUT_MS = 2000;
+
+function load(id, dir) {
+  const running = sources.get(id);
+  if (running) return running.ready;
+  const worker = new Worker(workerCode, {
+    eval: true,
+    workerData: { dir },
+    // 源把数据库、配置写在 NODE_PATH 下：每个源一个目录
+    env: Object.assign({}, process.env, { NODE_PATH: dir + '/data' }),
+  });
+  const ready = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('源启动超时')), 60000);
+    const ports = [];
+    let collectTimer = null;
+    let settled = false;
+    let probing = false;
+    // R123 换源提速：端口一上报就立即探测 /config，合法业务口
+    // 直接 settle，不再干等 300ms 收集窗口（旧版每次 /load
+    // 固定多等窗口）。探测不合法（管理口先到）则落回收集
+    // 窗口+逐口探测的原逻辑，多端口源正确性不变；/config
+    // 探测结果源内有缓存，Dart 验活再拉不重复付首拉成本。
+    const trySettleFast = async (port) => {
+      if (settled || probing) return;
+      probing = true;
+      let ok = false;
+      try { ok = await probeSites(port, 800); } catch (_) { ok = false; }
+      probing = false;
+      if (settled || !ok) return;
+      settled = true;
+      clearTimeout(timer);
+      if (collectTimer) clearTimeout(collectTimer);
+      resolve(port);
+    };
+    const settle = async () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      const uniq = [];
+      for (const p of ports) if (!uniq.includes(p)) uniq.push(p);
+      // 单端口源：与旧版完全一致，直接回传第一个端口（最快路径）。
+      if (uniq.length <= 1) return resolve(uniq[0] || 0);
+      // 多端口源：逐个探测 /config，挑出返回合法 sites 的业务口。
+      for (const p of uniq) {
+        if (await probeSites(p, PORT_PROBE_TIMEOUT_MS)) return resolve(p);
+      }
+      // 全部探测失败：回退首个端口（Dart 侧验活按原逻辑失败并回滚，不比现状差）。
+      console.error('[cat_host] multi-port probe: no port returned valid sites, ports=' + uniq.join(','));
+      resolve(uniq[0]);
+    };
+    worker.on('message', (m) => {
+      if (!m || (!m.port && !m.error)) return;
+      if (m.error) {
+        clearTimeout(timer);
+        if (collectTimer) clearTimeout(collectTimer);
+        if (!settled) {
+          settled = true;
+          reject(new Error(m.error));
+        }
+        return;
+      }
+      if (settled || ports.includes(m.port)) return;
+      ports.push(m.port);
+      trySettleFast(m.port);
+      // 每收到新端口就续一个收集窗口，给同一批端口上报留出时间。
+      if (collectTimer) clearTimeout(collectTimer);
+      collectTimer = setTimeout(settle, PORT_COLLECT_WINDOW_MS);
+    });
+    worker.once('error', (e) => {
+      clearTimeout(timer);
+      reject(e);
+    });
+    worker.once('exit', (code) => {
+      clearTimeout(timer);
+      if (sources.get(id) && sources.get(id).worker === worker) sources.delete(id);
+      reject(new Error('源已退出（' + code + '）'));
+    });
+  });
+  ready.catch(() => {
+    if (sources.get(id) && sources.get(id).worker === worker) sources.delete(id);
+    worker.terminate();
+  });
+  const entry = { worker, ready, outbound: [] };
+  worker.on('message', (m) => {
+    if (m && m.outbound) {
+      entry.outbound.push(m.outbound);
+      if (entry.outbound.length > 100) entry.outbound.splice(0, entry.outbound.length - 100);
+    }
+  });
+  sources.set(id, entry);
+  return ready;
+}
+
+// R76：宿主保活。NodeMobile 引擎一旦退出，同进程重启不受
+// 官方支持（Dart 侧自愈只能尽力），故宿主绝不能因事件循环
+// 空转退出：常驻一个 ref'd 定时器兜底。控制口 listen 出错/
+// 被关闭时自动重监听——旧版无 error 处理，listen 失败被
+// uncaughtException 吞掉后进程活着但控制口永久消失，App 侧
+// 每次 /load 都连接被拒且无从恢复（真机 16:30 三连失败形态）。
+setInterval(() => {}, 2147483647);
+
+const controlServer = http.createServer((req, res) => {
+  const send = (code, body) => {
+    res.writeHead(code, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(body));
+  };
+  if (req.headers['x-token'] !== token) return send(403, { error: 'forbidden' });
+  if (req.url === '/ping') return send(200, { ok: true, node: process.version });
+  let text = '';
+  req.setEncoding('utf8');
+  req.on('data', (chunk) => {
+    text += chunk;
+  });
+  req.on('end', async () => {
+    try {
+      const body = text ? JSON.parse(text) : {};
+      if (req.url === '/load') return send(200, { port: await load(String(body.id), String(body.dir)) });
+      if (req.url === '/outbound') {
+        const entry = sources.get(String(body.id));
+        const since = Number(body.since || 0);
+        const list = entry ? entry.outbound.filter((r) => r.ts >= since) : [];
+        return send(200, { ok: true, outbound: list.slice(-100) });
+      }
+      if (req.url === '/unload') {
+        const running = sources.get(String(body.id));
+        sources.delete(String(body.id));
+        if (running) await running.worker.terminate();
+        return send(200, { ok: true });
+      }
+      send(404, { error: 'not found' });
+    } catch (e) {
+      send(500, { error: String((e && e.message) || e) });
+    }
+  });
+});
+
+let controlListening = false;
+let controlRelistenTimer = null;
+function listenControl() {
+  if (controlListening) return;
+  try {
+    controlServer.listen(Number(controlPort), '127.0.0.1');
+  } catch (e) {
+    console.error('[cat_host] control listen throw', e && e.stack || e);
+    scheduleControlRelisten();
+  }
+}
+function scheduleControlRelisten() {
+  if (controlRelistenTimer) return;
+  controlRelistenTimer = setTimeout(() => {
+    controlRelistenTimer = null;
+    listenControl();
+  }, 1000);
+}
+controlServer.on('listening', () => {
+  controlListening = true;
+  console.log('cat host ready on ' + controlPort);
+});
+controlServer.on('error', (e) => {
+  controlListening = false;
+  console.error('[cat_host] control server error, relisten in 1s', e && e.stack || e);
+  scheduleControlRelisten();
+});
+controlServer.on('close', () => {
+  controlListening = false;
+  console.error('[cat_host] control server closed, relisten in 1s');
+  scheduleControlRelisten();
+});
+listenControl();

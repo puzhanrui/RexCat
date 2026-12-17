@@ -1,10 +1,11 @@
 build/
-*.xcodeproj
+# v64: Flutter 的 ios/Runner.xcodeproj 是编译必需工程文件，必须提交。
+# 仅继续忽略旧的 SwiftUI 工程（CatFlix.xcodeproj，见下）。
 .DS_Store
 *.ipa
 Payload/
 *.xcarchive
-RexCat.xcodeproj/
+CatFlix.xcodeproj/
 
 # NodeMobile.framework 使用 MiraPlay 已验证版本，内置在 Vendor/ 随仓库分发，
 # 不再由 CI 下载官方旧版。因此这里不再忽略 Vendor/。

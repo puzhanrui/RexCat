@@ -9,22 +9,22 @@ fi
 xcodegen generate --spec project.yml
 
 xcodebuild \
-  -project RexCat.xcodeproj \
-  -scheme RexCat \
+  -project CatFlix.xcodeproj \
+  -scheme CatFlix \
   -configuration Release \
   -destination 'generic/platform=iOS' \
-  -archivePath "$PWD/build/RexCat.xcarchive" \
+  -archivePath "$PWD/build/CatFlix.xcarchive" \
   CODE_SIGNING_ALLOWED=NO \
   CODE_SIGNING_REQUIRED=NO \
   ENTITLEMENTS_REQUIRED=NO \
   clean archive
 
-APP="build/RexCat.xcarchive/Products/Applications/RexCat.app"
+APP="build/CatFlix.xcarchive/Products/Applications/CatFlix.app"
 test -d "$APP" || { echo "ERROR: app bundle not found"; exit 1; }
 
 mkdir -p build/Payload
 cp -R "$APP" build/Payload/
 cd build
-zip -qry RexCat.ipa Payload
-ls -lh RexCat.ipa
-echo "IPA ready: $PWD/RexCat.ipa"
+zip -qry CatFlix.ipa Payload
+ls -lh CatFlix.ipa
+echo "IPA ready: $PWD/build/CatFlix.ipa"

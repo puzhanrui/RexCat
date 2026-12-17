@@ -1,0 +1,198 @@
+name: Build RexCat TrollStore IPA
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag to upload IPA to (leave empty to skip)'
+        required: false
+        type: string
+      asset_name:
+        description: 'IPA asset filename in the release'
+        required: false
+        default: 'RexCat-v1.ipa'
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-latest
+    # R29：Python 打包步骤要下载 CPython 运行时与第三方轮子，时限放宽到 60。
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      # R29：serious_python 构建期环境变量（写入 GITHUB_ENV 供后续所有步骤继承，
+      # 包括 pod install 与 xcodebuild 阶段 podspec 的 prepare_command 读取）。
+      # SERIOUS_PYTHON_VERSION 必须显式钉 3.13：不设时打包命令默认取最新 3.14，
+      # 且该值是单向输入，运行时版本据此定版（目标：CPython 3.13.15，与 biecuile 一致）。
+      # SERIOUS_PYTHON_DARWIN_SPM=0：本工程仍走 CocoaPods（Podfile 在仓），
+      # 关闭打包命令默认的 SPM 暂存，改由 podspec 在构建期嵌入 app/ 与 site-packages。
+      - name: Set serious_python build env (R29)
+        run: |
+          set -e
+          echo "SERIOUS_PYTHON_VERSION=3.13" >> "$GITHUB_ENV"
+          echo "SERIOUS_PYTHON_APP=$GITHUB_WORKSPACE/build/python/app" >> "$GITHUB_ENV"
+          echo "SERIOUS_PYTHON_SITE_PACKAGES=$GITHUB_WORKSPACE/build/python/site-packages" >> "$GITHUB_ENV"
+          echo "SERIOUS_PYTHON_BUNDLE_ID=com.rexcat.app" >> "$GITHUB_ENV"
+          echo "SERIOUS_PYTHON_DARWIN_SPM=0" >> "$GITHUB_ENV"
+
+      # 架构 §8.2 step2：与本地老版本解耦，固定 Flutter 版本。
+      # R29：3.16.9 → 3.44.2（Dart 3.12），为 serious_python 4.x 的硬性要求；
+      # Flutter 3.44 线最低 iOS 为 13，本应用部署目标 15.0 / 用户设备 15.3 均满足。
+      - name: Setup Flutter 3.44.2
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.44.2'
+          channel: stable
+          cache: true
+
+      # 真抄校验：cat_host.js 必须与 biecui_re/cat_host.js 逐字节一致。
+      - name: Verify cat_host.js byte-identical (真抄校验)
+        run: |
+          set -e
+          shasum -a 256 assets/engine/cat_host.js
+          EXPECTED=$(shasum -a 256 tools/baseline/cat_host.js | awk '{print $1}')
+          ACTUAL=$(shasum -a 256 assets/engine/cat_host.js | awk '{print $1}')
+          echo "expected=$EXPECTED actual=$ACTUAL"
+          test "$EXPECTED" = "$ACTUAL" || { echo "ERROR: cat_host.js 被修改，违反真抄红线"; exit 1; }
+          node --check assets/engine/cat_host.js
+
+      # 沿用已验证 md5 97696392 的 NodeMobile（阶段 B 验证 5dc72bda 后替换此断言）。
+      - name: Verify bundled NodeMobile.xcframework
+        run: |
+          set -e
+          test -f Vendor/NodeMobile.xcframework/ios-arm64/NodeMobile.framework/NodeMobile
+          ls -lh Vendor/NodeMobile.xcframework/ios-arm64/NodeMobile.framework/
+
+      # 版本号 v64 全同步断言（v55 漏改教训）。
+      - name: Verify RexCat version consistency
+        run: |
+          set -e
+          grep -q 'CFBundleVersion' ios/Runner/Info.plist
+          B=$(grep -A1 'CFBundleVersion' ios/Runner/Info.plist | grep string | sed 's/[^0-9]//g')
+          echo "Info.plist CFBundleVersion=$B"
+          test "$B" = "1" || { echo "ERROR: Info.plist 版本不是 1"; exit 1; }
+          grep -q 'version: 1.0.0+1' pubspec.yaml || { echo "ERROR: pubspec version 不同步"; exit 1; }
+          grep -q 'PRODUCT_BUNDLE_IDENTIFIER = com.rexcat.app;' ios/Runner.xcodeproj/project.pbxproj || { echo "ERROR: Bundle ID 被改"; exit 1; }
+
+      # R29 编译修复：本工程 pbxproj 为手工构造（R28 手加 NodeMobile.framework），
+      # 缺 Flutter 3.44 SPM 自动注入所需的标准 PBXFrameworksBuildPhase 关联，
+      # `flutter build ios --config-only` 会因 "Unable to find PBXFrameworksBuildPhase"
+      # 失败，且 serious_python_darwin 会被 SPM 路线接管却注入失败、两头落空。
+      # 关闭 Flutter SPM，令所有插件（含 serious_python_darwin）走 CocoaPods，
+      # 与作者设定的 SERIOUS_PYTHON_DARWIN_SPM=0 及仓库内 Podfile 一致。
+      # R29 编译修复：SPM 关闭由 pubspec.yaml 的
+      # flutter.config.enable-swift-package-manager: false 项目级配置完成
+      # （Flutter 3.44 官方文档方式，对所有构建环境生效，不依赖 CLI 参数拼写）。
+      - name: Flutter pub get
+        run: flutter pub get
+
+      # R29：打包 Python 应用（serious_python 4.7.2 的 package 命令）：
+      # 把 assets/engine/python（main.py 入口 + runner.py + base/）暂存到
+      # SERIOUS_PYTHON_APP，并按 requirements.txt 把第三方包（requests/lxml/
+      # pycryptodome/cssselect/certifi，对齐 biecuile 的 site-packages 构成）
+      # 装进 SERIOUS_PYTHON_SITE_PACKAGES；构建期由 serious_python_darwin 的
+      # podspec 一并嵌入 app 包。-r -r -r 是该命令文档给定的 requirements 传参形式。
+      - name: Package Python app (serious_python, R29)
+        run: |
+          set -e
+          dart run serious_python:main package assets/engine/python -p iOS -r -r -r assets/engine/python/requirements.txt
+          echo "=== staged python app ==="
+          ls -la "$SERIOUS_PYTHON_APP"
+          test -f "$SERIOUS_PYTHON_APP/main.py" || { echo "ERROR: main.py 未进入 Python app 暂存目录"; exit 1; }
+          echo "=== staged site-packages ==="
+          ls "$SERIOUS_PYTHON_SITE_PACKAGES" | head -30
+
+      # R13 播放链路修复：CI 静态分析仅供参考（历史 lint 会令非零退出），
+      # 权威编译由后续 xcodebuild archive 保证，故此处不阻断构建。
+      - name: Flutter analyze (R13 source check, non-blocking)
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings || true
+
+      - name: Pod install
+        run: |
+          cd ios
+          pod install --repo-update
+
+      # flutter build ipa 即使 --no-codesign 也会因无 Development Team 失败，
+      # 但其 xcodebuild archive 阶段已成功（Flutter 引擎由 xcode_backend.sh 编入）。
+      # 改为直接 xcodebuild archive + 手动打包，沿用 v63 SwiftUI CI 的成熟流程。
+      - name: Build unsigned archive
+        run: |
+          set -e
+          # 强制 Flutter 生成完整的 Generated.xcconfig（含 FLUTTER_ROOT 等），
+          # 覆盖仓库里的占位文件，确保 xcodebuild 能注入 Flutter 构建变量。
+          flutter build ios --config-only --no-codesign
+          xcodebuild \
+            -workspace ios/Runner.xcworkspace \
+            -scheme Runner \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$PWD/build/Runner.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            ENTITLEMENTS_REQUIRED=NO \
+            clean archive
+
+      - name: Package + ad-hoc sign IPA
+        run: |
+          set -e
+          APP="build/Runner.xcarchive/Products/Applications/Runner.app"
+          test -d "$APP" || { echo "ERROR: app bundle not found at $APP"; exit 1; }
+          echo "=== embedded frameworks ==="
+          ls -lh "$APP/Frameworks/" 2>/dev/null || true
+          # ad-hoc 重签所有 embedded framework（TrollStore 无需有效签名）
+          find "$APP/Frameworks" -maxdepth 1 -name "*.framework" -print0 | while IFS= read -r -d '' fw; do
+            echo "Signing $fw"
+            codesign --force --sign - --timestamp=none "$fw" 2>/dev/null || true
+          done
+          mkdir -p build/Payload
+          cp -R "$APP" build/Payload/
+          cd build
+          zip -qry RexCat.ipa Payload
+          shasum -a 256 RexCat.ipa
+          cd ..
+          echo "IPA ready: build/RexCat.ipa"
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: RexCat-v1-TrollStore-IPA
+          path: build/RexCat.ipa
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload IPA to Release (best effort)
+        if: ${{ github.event_name == 'workflow_dispatch' || vars.REXCAT_RELEASE_TAG != '' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.release_tag || vars.REXCAT_RELEASE_TAG }}
+          IPA_NAME: ${{ inputs.asset_name || 'RexCat-v1.ipa' }}
+        run: |
+          set -e
+          if [ -z "$RELEASE_TAG" ]; then echo "No release tag, skip."; exit 0; fi
+          cp build/RexCat.ipa "build/$IPA_NAME"
+          RELEASE_ID=""
+          for i in 1 2 3 4 5 6 7 8; do
+            REL=$(curl -s -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${{ github.repository }}/releases/tags/$RELEASE_TAG")
+            RELEASE_ID=$(echo "$REL" | python3 -c "import json,sys; d=json.loads(sys.stdin.read(),strict=False); print(d.get('id',''))" 2>/dev/null || true)
+            if [ -n "$RELEASE_ID" ]; then echo "release_id=$RELEASE_ID"; break; fi
+            sleep 8
+          done
+          if [ -z "$RELEASE_ID" ]; then echo "ERROR: cannot resolve release id"; exit 1; fi
+          UPLOAD_URL="https://uploads.github.com/repos/${{ github.repository }}/releases/$RELEASE_ID/assets?name=$IPA_NAME"
+          for i in 1 2 3 4 5 6; do
+            code=$(curl -s -o /dev/null -w "%{http_code}" -X POST -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Content-Type: application/octet-stream" --data-binary @"build/$IPA_NAME" "$UPLOAD_URL")
+            echo "upload attempt $i: http=$code"
+            if [ "$code" = "201" ]; then echo "Release upload done."; exit 0; fi
+            sleep 10
+          done
+          echo "ERROR: release upload failed after retries"; exit 1
