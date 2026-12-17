@@ -10,7 +10,7 @@ import 'data/cache_store.dart';
 import 'data/store.dart';
 import 'engine/source_manager.dart';
 import 'ui/log/log_center_page.dart';
-import 'ui/shell/main_shell.dart';
+import 'rex/rex_shell.dart';
 import 'widgets/theme.dart';
 
 /// R76：全 App 固定简体中文 locale。界面本就是中文，固定 locale
@@ -136,12 +136,12 @@ class _CatFlixAppState extends State<CatFlixApp> {
             'system' => ThemeMode.system,
             _ => ThemeMode.dark,
           },
-          home: MainShell(store: store, cacheStore: cacheStore),
+          home: RexShell(store: store, cacheStore: cacheStore),
           routes: <String, WidgetBuilder>{
             '/logs': (_) => const LogCenterPage(),
           },
           onUnknownRoute: (settings) => MaterialPageRoute<void>(
-            builder: (_) => MainShell(store: store, cacheStore: cacheStore),
+            builder: (_) => RexShell(store: store, cacheStore: cacheStore),
           ),
           builder: (context, child) {
             // 全局未捕获 Flutter 错误写入日志（L01）。

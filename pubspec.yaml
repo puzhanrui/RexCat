@@ -2,7 +2,7 @@ name: rexcat
 description: RexCat —— Rex 界面猫源播放器（猫源引擎复制自 CatFlix，界面按 Rex 复刻，iOS 15.0+）。
 publish_to: "none"
 # version 语义：1.0.0 为对外版本，+1 为 build number，与 iOS CFBundleVersion=1 同步（CI 有一致性断言）。
-version: 1.0.0+1
+version: 1.0.1+2
 
 environment:
   # R29：CI 使用 Flutter 3.44.2 / Dart 3.12（旧值 >=3.2.0 对应 Flutter 3.16.9 / Dart 3.2）。
