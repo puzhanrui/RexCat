@@ -813,32 +813,13 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                   padding: const EdgeInsets.only(left: 12),
                   child: _frostedCircleButton(
                     icon: Icons.arrow_back_ios_new,
-                    iconColor: AppTheme.pink,
+                    iconColor: Colors.white,
                     tooltip: '返回',
                     onPressed: () => Navigator.of(context).pop(),
                   ),
                 ),
                 leadingWidth: 56,
                 actions: [
-                  // TMDB 胶囊：biecuile 右上标识，本页只做静态徽标（无点击动作，
-                  // 不是按钮）；TMDB 数据本身在首页，与详情源无关。
-                  Padding(
-                    padding: const EdgeInsets.only(right: 12),
-                    child: Center(
-                      child: GlassSurface(
-                        borderRadius: BorderRadius.circular(20),
-                        // R87：压海报白字，两档都黑玻璃。
-                        tintColor: Colors.black,
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 12, vertical: 7),
-                        child: const Text('TMDB',
-                            style: TextStyle(
-                                color: Colors.white,
-                                fontSize: 13,
-                                fontWeight: FontWeight.bold)),
-                      ),
-                    ),
-                  ),
                   if (_loading)
                     IconButton(
                       icon: const Icon(Icons.close),
@@ -850,14 +831,16 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                   titlePadding: const EdgeInsets.fromLTRB(16, 0, 16, 14),
                   title: Column(
                     mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
                         displayTitle,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        textAlign: TextAlign.center,
+                        textAlign: TextAlign.left,
                         style: const TextStyle(
-                          fontSize: 22,
+                          fontSize: 24,
+                          letterSpacing: 0.5,
                           fontWeight: FontWeight.bold,
                           color: Colors.white,
                           shadows: <Shadow>[
@@ -914,32 +897,29 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      // 元信息行：共N个盘 · 年份 · 地区 · 分类（有才拼，无则跳过）。
+                      // RxxCat v4 官方截图序：元信息 -> 播放行 -> 简介。
                       if (infoPending)
-                        const Center(
+                        const Align(
+                            alignment: Alignment.centerLeft,
                             child: _SkeletonBar(width: 220, height: 11))
                       else if (_metaParts().isNotEmpty)
                         Text(
                           _metaParts().join(' · '),
-                          textAlign: TextAlign.center,
+                          textAlign: TextAlign.left,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
-                              fontSize: 12, color: context.text2),
+                              fontSize: 13, color: context.text2),
                         ),
-                      const SizedBox(height: 10),
-                      // 简介 2 行，点击展开/收起（录像里是 2 行）。
-                      _buildDescription(desc, infoPending),
                       const SizedBox(height: 14),
-                      // 加载中（骨架期）显示转圈，对齐录像 m001 标题下的 spinner。
                       if (infoPending) ...[
                         const Center(child: CircularProgressIndicator()),
                         const SizedBox(height: 14),
                       ],
-                      // R46 毛玻璃播放按钮：跟随最近播的集（见 _targetForLine）。
                       _buildPlayButton(lines),
+                      const SizedBox(height: 14),
+                      _buildDescription(desc, infoPending),
                       const SizedBox(height: 16),
-                      // R46：搜索 / 下载 / 收藏 / 日历 / … 五圆钮等分毛玻璃。
                       _buildActionRow(),
                       if (lines.isNotEmpty) ...[
                         const SizedBox(height: 20),
@@ -1133,7 +1113,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
     final tmdb = widget.target.tmdbScore;
     return Row(
       mainAxisSize: MainAxisSize.min,
-      mainAxisAlignment: MainAxisAlignment.center,
+      mainAxisAlignment: MainAxisAlignment.start,
       children: [
         if (douban != null) ...[
           Container(
@@ -1160,7 +1140,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
             decoration: BoxDecoration(
-              color: const Color(0xFF2A2A33),
+              color: const Color(0xFF01B4E4),
               borderRadius: BorderRadius.circular(4),
             ),
             child: const Text('TMDB',
@@ -1348,13 +1328,15 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
         resume > 0 || (target != null && target.exactHistory);
     // R40 F6：解析进行中转圈 + “正在打开播放器…”，不可再点。
     final busy = _isPlayingEpisode;
+    // RxxCat v4 官方截图：白胶囊双行「开始播放 / 第N集」。
     final label = busy
         ? '正在打开播放器…'
         : !canPlay
             ? (_loading ? '资源加载中…' : '暂无资源')
-            : (continued ? '继续播放' : '播放') +
-                (epLabel.isEmpty ? '' : ' $epLabel') +
-                (resume > 0 ? ' · ${_formatClock(resume)}' : '');
+            : (continued ? '继续播放' : '开始播放');
+    final subLabel = (!busy && canPlay)
+        ? (epLabel + (resume > 0 ? ' · ${_formatClock(resume)}' : ''))
+        : '';
     VoidCallback? onTap;
     if (!busy && canPlay) {
       if (target != null) {
@@ -1387,53 +1369,82 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
         onTap = () => _playCard(firstCard!);
       }
     }
-    return SizedBox(
-      width: double.infinity,
-      height: 52,
-      child: GlassSurface(
-        borderRadius: BorderRadius.circular(26),
-        tintOpacity: onTap == null ? 0.35 : 0.92,
-        tintColor: Colors.black,
-        borderColor: Colors.black,
-        child: Material(
-          type: MaterialType.transparency,
-          child: InkWell(
-            borderRadius: BorderRadius.circular(26),
-            onTap: onTap,
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 20),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  if (busy)
-                    SizedBox(
-                        width: 20,
-                        height: 20,
-                        child: CircularProgressIndicator(
-                            strokeWidth: 2, color: Colors.white))
-                  else
-                    Icon(Icons.play_arrow,
-                        size: 22,
-                        color: onTap == null ? Colors.white54 : Colors.white),
-                  const SizedBox(width: 8),
-                  Flexible(
-                    child: Text(
-                      label,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                          fontSize: 16,
-                          fontWeight: FontWeight.w600,
-                          color:
-                              onTap == null ? Colors.white54 : Colors.white),
+    final fg = onTap == null ? Colors.black38 : Colors.black;
+    return Row(
+      children: [
+        Expanded(
+          child: SizedBox(
+            height: 56,
+            child: Material(
+              color: onTap == null
+                  ? Colors.white.withValues(alpha: 0.55)
+                  : Colors.white,
+              borderRadius: BorderRadius.circular(28),
+              child: InkWell(
+                borderRadius: BorderRadius.circular(28),
+                onTap: onTap,
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    if (busy)
+                      const SizedBox(
+                          width: 20,
+                          height: 20,
+                          child: CircularProgressIndicator(
+                              strokeWidth: 2, color: Colors.black))
+                    else
+                      Icon(Icons.play_arrow, size: 22, color: fg),
+                    const SizedBox(width: 6),
+                    Flexible(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(label,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                  fontSize: 16,
+                                  fontWeight: FontWeight.w600,
+                                  color: fg)),
+                          if (subLabel.isNotEmpty)
+                            Text(subLabel,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                    fontSize: 11, color: Colors.black54)),
+                        ],
+                      ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
           ),
         ),
-      ),
+        const SizedBox(width: 10),
+        // 官方截图右侧玻璃胶囊（加入片单）；本工程对应收藏。
+        SizedBox(
+          width: 72,
+          height: 56,
+          child: GlassSurface(
+            borderRadius: BorderRadius.circular(28),
+            tintColor: context.isDark ? Colors.black : Colors.white,
+            borderColor: context.text1,
+            child: IconButton(
+              icon: Icon(
+                  _favorite
+                      ? Icons.playlist_add_check
+                      : Icons.playlist_add,
+                  size: 24,
+                  color: _favorite ? AppTheme.pink : context.text1),
+              tooltip: _favorite ? '已收藏' : '收藏',
+              padding: EdgeInsets.zero,
+              onPressed: _toggleFavorite,
+            ),
+          ),
+        ),
+      ],
     );
   }
 
@@ -1459,12 +1470,6 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
           icon: Icons.download_outlined,
           tooltip: '下载',
           onPressed: _showDownloadSheet,
-        ),
-        _circleAction(
-          icon: _favorite ? Icons.favorite : Icons.favorite_border,
-          iconColor: _favorite ? AppTheme.pink : context.text1,
-          tooltip: _favorite ? '已收藏' : '收藏',
-          onPressed: _toggleFavorite,
         ),
         _circleAction(
           icon: Icons.calendar_month_outlined,
@@ -1536,8 +1541,8 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
         children: [
           Text(
             desc,
-            textAlign: TextAlign.center,
-            maxLines: _descExpanded ? null : 2,
+            textAlign: TextAlign.left,
+            maxLines: _descExpanded ? null : 3,
             overflow: TextOverflow.ellipsis,
             style: TextStyle(
               fontSize: 13,
@@ -1550,7 +1555,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
               padding: const EdgeInsets.only(top: 4),
               child: Text(
                 _descExpanded ? '收起' : '展开全文',
-                textAlign: TextAlign.center,
+                textAlign: TextAlign.left,
                 style: TextStyle(
                     fontSize: 12,
                     color: context.isDark
@@ -1656,7 +1661,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
           children: [
             Text('选集',
                 style: TextStyle(
-                    fontSize: 18,
+                    fontSize: 20,
                     fontWeight: FontWeight.bold,
                     color: context.text1)),
             const SizedBox(width: 12),

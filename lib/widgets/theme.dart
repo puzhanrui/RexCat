@@ -9,6 +9,14 @@ class AppTheme {
   static const Color orange = Color(0xFFFF8A3D);
   static const Color accent = pink;
 
+  // RxxCat v4：Rex 官方截图配色板（产物取色，近似值）。
+  static const Color rexPink = Color(0xFFF0A8B4);
+  static const Color rexMagenta = Color(0xFFE49CCC);
+  static const Color rexWarmOrange = Color(0xFFF0B49C);
+  static const Color rexPurple = Color(0xFF9C90F0);
+  static const Color rexDeepPurple = Color(0xFF8478F0);
+  static const Color rexLightBg = Color(0xFFFAFAFC);
+
   static const Gradient accentGradient = LinearGradient(
     colors: [pink, orange],
     begin: Alignment.topLeft,
@@ -26,7 +34,7 @@ class AppTheme {
   static const Color darkBackground = Colors.black;
   static const Color darkSurface = Color(0xFF1C1C22);
   static const Color darkChip = Color(0xFF2A2A33);
-  static const Color lightBackground = Color(0xFFF7F7FA);
+  static const Color lightBackground = Color(0xFFFAFAFC);
   static const Color lightSurface = Color(0xFFFFFFFF);
   static const Color lightChip = Color(0xFFE9E9EF);
   static const Color lightText1 = Color(0xFF1A1A1E);

@@ -1327,7 +1327,7 @@ class _SettingsPage extends StatelessWidget {
           ]),
           const SizedBox(height: 22),
           const Center(
-            child: Text('RxxCat 1.0.2',
+            child: Text('RxxCat 1.0.3',
                 style: TextStyle(fontSize: 13, color: _sub)),
           ),
         ],

@@ -24,8 +24,8 @@ const String kLogIngestToken = '';
 /// 上报携带的 App 版本，与 pubspec / iOS CFBundleVersion 对齐。
 /// R106：带 R 轮次后缀（dong 要求日志能分轮次），以后每轮
 /// 与 kDiagVersion 同步更新本值与 kLogDiagVersion。
-const String kLogAppVersion = 'RxxCat 1.0.2+3';
-const String kLogDiagVersion = 'RxxCat v3';
+const String kLogAppVersion = 'RxxCat 1.0.3+4';
+const String kLogDiagVersion = 'RxxCat v4';
 
 const String kLogUploadEnabledPrefKey = 'log.upload.enabled';
 const String _kPrefDeviceId = 'log.device.id';
