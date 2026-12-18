@@ -1,4 +1,3 @@
-import 'dart:async';
 import 'dart:ui';
 
 import 'package:flutter/material.dart';
@@ -522,25 +521,7 @@ class _DiscoverPageState extends State<_DiscoverPage> {
                                   Text('看到 $mm:$ss',
                                       style: const TextStyle(
                                           color: Colors.white, fontSize: 14)),
-                                  const SizedBox(height: 8),
-                                  Container(
-                                    height: 3,
-                                    decoration: BoxDecoration(
-                                      color: Colors.white.withOpacity(0.35),
-                                      borderRadius: BorderRadius.circular(2),
-                                    ),
-                                    child: FractionallySizedBox(
-                                      alignment: Alignment.centerLeft,
-                                      widthFactor: 0.4,
-                                      child: Container(
-                                        decoration: BoxDecoration(
-                                          color: Colors.white,
-                                          borderRadius:
-                                              BorderRadius.circular(2),
-                                        ),
-                                      ),
-                                    ),
-                                  ),
+                                  // 无总时长字段，不画假进度比例，只显示已看到的时间。
                                 ],
                               ),
                             ),
@@ -1215,31 +1196,10 @@ class _SettingsPage extends StatelessWidget {
                       ),
                     ],
                   ),
-                  const SizedBox(height: 16),
-                  ClipRRect(
-                    borderRadius: BorderRadius.circular(10),
-                    child: Row(
-                      children: <Widget>[
-                        _barSegment(46, const Color(0xFFFF9500)),
-                        _barSegment(3, const Color(0xFF0A84FF)),
-                        _barSegment(3, const Color(0xFF30D158)),
-                        _barSegment(48, const Color(0xFF9A97A3)),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(height: 14),
-                  Wrap(
-                    spacing: 16,
-                    runSpacing: 8,
-                    children: <Widget>[
-                      _legend(const Color(0xFF5E5CE6), '视频'),
-                      _legend(const Color(0xFFFF9500), '图片'),
-                      _legend(const Color(0xFF0A84FF), '资源库'),
-                      _legend(const Color(0xFF30D158), '下载'),
-                      _legend(const Color(0xFF64D2FF), 'AI 模型'),
-                      _legend(const Color(0xFF9A97A3), '其他'),
-                    ],
-                  ),
+                  const SizedBox(height: 10),
+                  // 无分类占用真数，不画假比例条；点进数据与存储页看真实占用。
+                  const Text('点开查看真实占用',
+                      style: TextStyle(fontSize: 14, color: _sub)),
                 ],
               ),
             ),
@@ -1359,26 +1319,6 @@ class _SettingsPage extends StatelessWidget {
           ),
         ],
       ),
-    );
-  }
-
-  Widget _barSegment(int flex, Color color) => Expanded(
-        flex: flex,
-        child: Container(height: 20, color: color),
-      );
-
-  Widget _legend(Color color, String label) {
-    return Row(
-      mainAxisSize: MainAxisSize.min,
-      children: <Widget>[
-        Container(
-          width: 11,
-          height: 11,
-          decoration: BoxDecoration(shape: BoxShape.circle, color: color),
-        ),
-        const SizedBox(width: 6),
-        Text(label, style: const TextStyle(fontSize: 15, color: _ink)),
-      ],
     );
   }
 
