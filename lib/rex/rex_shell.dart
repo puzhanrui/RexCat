@@ -21,6 +21,7 @@ import '../ui/player/play_settings_page.dart';
 import '../ui/settings/account_management_page.dart';
 import '../ui/settings/backup_restore_page.dart';
 import '../ui/settings/danmu_sources_page.dart';
+import '../ui/settings/downloads_page.dart';
 import '../ui/settings/general_settings_pages.dart';
 import '../ui/shell/data_storage_page.dart';
 import '../ui/subscribe/sources_page.dart';
@@ -1312,9 +1313,21 @@ class _SettingsPage extends StatelessWidget {
                 DataStoragePage(store: store)),
             (Icons.receipt_long_outlined, '日志中心', const LogCenterPage()),
           ]),
+          const SizedBox(height: 30),
+          const Text('服务与模块',
+              style: TextStyle(
+                  fontSize: 17, fontWeight: FontWeight.w600, color: _sub)),
+          const SizedBox(height: 14),
+          _rows(context, <(IconData, String, Widget)>[
+            (Icons.library_books_outlined, '资源库', SourcesPage(store: store)),
+            (Icons.download_outlined, '下载', DownloadsPage(store: store)),
+            (Icons.cloud_outlined, '备份同步', const BackupRestorePage()),
+            (Icons.account_circle_outlined, 'Trakt 账号',
+                const AccountManagementPage()),
+          ]),
           const SizedBox(height: 22),
           const Center(
-            child: Text('RxxCat 1.0.1',
+            child: Text('RxxCat 1.0.2',
                 style: TextStyle(fontSize: 13, color: _sub)),
           ),
         ],

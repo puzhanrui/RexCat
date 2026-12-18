@@ -1092,7 +1092,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
     // 浅色改深字色同透明度）；选中粉底+白边两模式不变。
     return BoxDecoration(
       color: selected
-          ? AppTheme.pink
+          ? Colors.black  // RxxCat v3: Rex 选中黑胶囊（推断，无详情截图）
           : context.text1.withValues(alpha: 0.10),
       borderRadius: BorderRadius.circular(radius),
       border: Border.all(
@@ -1392,9 +1392,9 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
       height: 52,
       child: GlassSurface(
         borderRadius: BorderRadius.circular(26),
-        tintOpacity: onTap == null ? 0.45 : 0.32,
-        tintColor: context.isDark ? Colors.black : Colors.white,
-        borderColor: context.text1,
+        tintOpacity: onTap == null ? 0.35 : 0.92,
+        tintColor: Colors.black,
+        borderColor: Colors.black,
         child: Material(
           type: MaterialType.transparency,
           child: InkWell(
@@ -1410,11 +1410,11 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                         width: 20,
                         height: 20,
                         child: CircularProgressIndicator(
-                            strokeWidth: 2, color: context.text1))
+                            strokeWidth: 2, color: Colors.white))
                   else
                     Icon(Icons.play_arrow,
                         size: 22,
-                        color: onTap == null ? context.text3 : context.text1),
+                        color: onTap == null ? Colors.white54 : Colors.white),
                   const SizedBox(width: 8),
                   Flexible(
                     child: Text(
@@ -1425,7 +1425,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                           fontSize: 16,
                           fontWeight: FontWeight.w600,
                           color:
-                              onTap == null ? context.text3 : context.text1),
+                              onTap == null ? Colors.white54 : Colors.white),
                     ),
                   ),
                 ],
@@ -1872,7 +1872,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
         size.isEmpty ? ep.name : '${ep.name} $size');
     return Container(
       constraints: const BoxConstraints(minHeight: 48),
-      decoration: _translucentDecoration(radius: 10),
+      decoration: _translucentDecoration(radius: 14),
       child: InkWell(
         borderRadius: BorderRadius.circular(10),
         onTap: () => _playEpisode(
@@ -1934,15 +1934,15 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
   Widget _gridEpisodeButton(
       {required String label, required VoidCallback onTap}) {
     return Container(
-      decoration: _translucentDecoration(radius: 10),
+      decoration: _translucentDecoration(radius: 14),
       child: InkWell(
-        borderRadius: BorderRadius.circular(10),
+        borderRadius: BorderRadius.circular(14),
         onTap: onTap,
         child: Center(
           child: Text(label,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
-              style: TextStyle(fontSize: 13, color: context.text1)),
+              style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: context.text1)),
         ),
       ),
     );
