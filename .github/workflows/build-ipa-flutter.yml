@@ -78,8 +78,8 @@ jobs:
           grep -q 'CFBundleVersion' ios/Runner/Info.plist
           B=$(grep -A1 'CFBundleVersion' ios/Runner/Info.plist | grep string | sed 's/[^0-9]//g')
           echo "Info.plist CFBundleVersion=$B"
-          test "$B" = "2" || { echo "ERROR: Info.plist 版本不是 2"; exit 1; }
-          grep -q 'version: 1.0.1+2' pubspec.yaml || { echo "ERROR: pubspec version 不同步"; exit 1; }
+          test "$B" = "3" || { echo "ERROR: Info.plist 版本不是 3"; exit 1; }
+          grep -q 'version: 1.0.2+3' pubspec.yaml || { echo "ERROR: pubspec version 不同步"; exit 1; }
           grep -q 'PRODUCT_BUNDLE_IDENTIFIER = com.rexcat.app;' ios/Runner.xcodeproj/project.pbxproj || { echo "ERROR: Bundle ID 被改"; exit 1; }
 
       # R29 编译修复：本工程 pbxproj 为手工构造（R28 手加 NodeMobile.framework），
